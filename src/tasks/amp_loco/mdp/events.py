@@ -1082,3 +1082,23 @@ def update_ball_obs_ghost(
     env.scene[ghost_cfg.name].write_mocap_pose_to_sim(
         pose, env_ids=torch.arange(pos_w.shape[0], device=pos_w.device)
     )
+
+
+def randomize_gyro_bias(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor | None,
+    max_bias: float = 0.01,
+) -> None:
+    """Per-environment gyro offset in rad/s, uniform in +/- ``max_bias`` per axis.
+
+    The measured gyro bias of the real robots is up to 0.01 rad/s and differs per
+    robot. The actor gyro (``imu_gyro_biased``) adds it. The critic sees the true
+    value.
+    """
+    if not hasattr(env, "gyro_bias"):
+        env.gyro_bias = torch.zeros(env.num_envs, 3, device=env.device)
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=env.device)
+    env.gyro_bias[env_ids] = (
+        2.0 * torch.rand(env_ids.shape[0], 3, device=env.device) - 1.0
+    ) * max_bias

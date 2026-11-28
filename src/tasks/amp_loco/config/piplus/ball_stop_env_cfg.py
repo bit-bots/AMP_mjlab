@@ -541,6 +541,8 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       if _ev.mode == "startup" and (
         "mdp.dr" in getattr(_ev.func, "__module__", "")
         or _ev.func is randomize_terrain_contact
+        or _ev.func is amp_mdp.randomize_leg_actuators
+        or _ev.func is amp_mdp.randomize_gyro_bias
       ):
         _ev.mode = "reset"
 

@@ -34,11 +34,14 @@ def _apply_imu_bias(env: "ManagerBasedRlEnv", vec: torch.Tensor) -> torch.Tensor
 def imu_gyro_biased(env: "ManagerBasedRlEnv", sensor_name: str) -> torch.Tensor:
   """Gyro (base angular velocity) sensor reading with the IMU mounting bias applied.
 
+  The per-environment gyro offset of ``randomize_gyro_bias`` is added too.
   Actor-only variant of ``builtin_sensor``; the clean critic keeps the unbiased
   reading. Additive gyro noise is applied on top by the observation manager.
   """
   sensor = env.scene[sensor_name]
-  return _apply_imu_bias(env, sensor.data)
+  gyro = _apply_imu_bias(env, sensor.data)
+  bias = getattr(env, "gyro_bias", None)
+  return gyro if bias is None else gyro + bias
 
 
 def imu_projected_gravity_biased(
