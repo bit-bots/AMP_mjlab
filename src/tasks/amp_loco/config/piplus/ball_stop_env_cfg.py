@@ -271,6 +271,12 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.observations["critic"].terms["ball_stop_state"] = ObservationTermCfg(
     func=amp_mdp.ball_stop_state_obs,
   )
+  # Ball depth behind the start line (m, > 0 behind): critic only, needed to
+  # predict bs_behind_shaping (the start pose is not otherwise observed).
+  cfg.observations["critic"].terms["ball_behind_depth"] = ObservationTermCfg(
+    func=amp_mdp.ball_behind_depth_obs,
+    params={"ball_name": BALL_NAME},
+  )
   # Actor ball position: noisy and delayed in the world frame, like the kick
   # task, but the isotropic std grows with the ball distance
   # (BALL_OBS_STD_BASE + BALL_OBS_STD_PER_M * r: ~2 cm close like the kick
@@ -355,16 +361,32 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     func=amp_mdp.ball_stop_contact,
     weight=250.0,
   )
-  # After contact: ball still rolling (|v_xy|, m/s), x2 while the ball is
-  # behind the robot. -2 per m/s and second: a ball still rolling at 1 m/s
-  # behind the robot for 1 s costs 4.
+  # After contact: ball still rolling (|v_xy|, m/s). -2 per m/s and second.
+  # No extra factor behind the robot any more (behind_scale 1, was a binary
+  # x2): "behind" is handled by bs_behind_shaping below.
   cfg.rewards["bs_post_contact_ball_speed"] = RewardTermCfg(
     func=amp_mdp.ball_stop_post_contact_ball_speed,
     weight=-2.0,
     params={
       "ball_cfg": copy.deepcopy(_ball),
-      "behind_scale": 2.0,
+      "behind_scale": 1.0,
       "behind_tol": BALL_BEHIND_TOL,
+    },
+  )
+  # Ball behind the start line: potential-based shaping, Phi = -f(d),
+  # f = tanh(softplus_2cm(d - tol) / 0.2 m) (smooth, saturates ~20 cm behind
+  # the line). Positive when the ball comes forward, negative when it rolls
+  # back; per episode it sums to ~ -4 * f(d at the end) (the end potential
+  # counts), so a ball fully behind costs ~4 (success bonus: 5).
+  cfg.rewards["bs_behind_shaping"] = RewardTermCfg(
+    func=amp_mdp.ball_stop_behind_shaping,
+    weight=4.0,
+    params={
+      "ball_cfg": copy.deepcopy(_ball),
+      "gamma": 0.99,
+      "tol": BALL_BEHIND_TOL,
+      "soft_width": 0.02,
+      "sat_dist": 0.2,
     },
   )
   # After contact: robot base still moving (|v_xy|^2 + w_z^2).

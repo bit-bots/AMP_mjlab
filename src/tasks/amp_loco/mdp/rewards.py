@@ -1279,6 +1279,58 @@ def ball_behind_start(
   return (rel * env.bs_start_fwd[env_ids]).sum(-1) < -tol
 
 
+def ball_behind_depth(
+  env: ManagerBasedRlEnv, ball: Entity, env_ids=slice(None)
+) -> torch.Tensor:
+  """Signed distance (m) of the ball behind the line through the robot's
+  START pose (see ``ball_behind_start``): > 0 behind, < 0 in front."""
+  rel = ball.data.root_link_pos_w[env_ids, :2] - env.bs_start_xy[env_ids]
+  return -(rel * env.bs_start_fwd[env_ids]).sum(-1)
+
+
+def ball_stop_behind_shaping(
+  env: ManagerBasedRlEnv,
+  ball_cfg: SceneEntityCfg,
+  gamma: float = 0.99,
+  tol: float = 0.05,
+  soft_width: float = 0.02,
+  sat_dist: float = 0.2,
+) -> torch.Tensor:
+  """Potential-based shaping for "ball behind the start line".
+
+  Potential ``Phi = -f(d)`` with ``d`` = ``ball_behind_depth`` - ``tol`` and
+  ``f(d) = tanh(softplus_w(d) / sat_dist)``, ``softplus_w(d) =
+  w * log(1 + exp(d / w))``, ``w = soft_width``. So f is ~0 in front of the
+  line, rises smoothly around the tolerance (no step) and saturates at 1
+  about ``sat_dist`` behind it: a ball 3 m behind is not much worse than one
+  30 cm behind.
+
+  Returns ``(gamma * Phi(s') - Phi(s)) / dt``. The reward manager multiplies
+  by ``weight * dt``, so per episode the term sums to about
+  ``weight * (Phi_T - Phi_0)``: with ``Phi_0 ~ 0`` (ball in front at the
+  start) that is ``-weight * f(d_T)``, the potential at the episode end is
+  NOT set to 0 on termination, so where the ball ends up counts. Every
+  step in between: positive when the ball comes forward, negative when it
+  rolls back. Use with a positive weight. Active in all phases (before
+  contact the ball is in front, so Phi ~ 0)."""
+  ball: Entity = env.scene[ball_cfg.name]
+  if not hasattr(env, "bs_start_xy"):
+    return torch.zeros(env.num_envs, device=env.device)
+  d = ball_behind_depth(env, ball) - tol
+  w = soft_width
+  f = torch.tanh(w * torch.nn.functional.softplus(d / w) / sat_dist)
+  phi = -f
+  prev = getattr(env, "bs_behind_phi_prev", None)
+  if prev is None:
+    prev = phi.clone()
+  # First step of an episode: the stored potential is from the last
+  # episode's terminal state (rewards are computed before the reset).
+  first = env.episode_length_buf <= 1
+  prev = torch.where(first, phi, prev)
+  env.bs_behind_phi_prev = phi.clone()
+  return (gamma * phi - prev) / env.step_dt
+
+
 def ball_stop_post_contact_ball_speed(
   env: ManagerBasedRlEnv,
   ball_cfg: SceneEntityCfg,

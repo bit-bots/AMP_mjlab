@@ -382,6 +382,18 @@ def robot_body_ang_vel_b(
 
     return body_ang_vel_b.reshape(env.num_envs, -1)
 
+def ball_behind_depth_obs(env: ManagerBasedRlEnv, ball_name: str = "ball", clip: float = 2.0) -> torch.Tensor:
+    """Critic-only: signed distance (m) of the ball behind the line through
+    the robot's START pose (> 0 behind), clipped to +-``clip``. Privileged:
+    the start pose is needed to predict ball_stop_behind_shaping."""
+    if not hasattr(env, "bs_start_xy"):
+        return torch.zeros(env.num_envs, 1, device=env.device)
+    ball = env.scene[ball_name]
+    rel = ball.data.root_link_pos_w[:, :2] - env.bs_start_xy
+    d = -(rel * env.bs_start_fwd).sum(-1)
+    return d.clamp(-clip, clip).unsqueeze(-1)
+
+
 def ball_stop_state_obs(
     env: ManagerBasedRlEnv, incoming_horizon_s: float = 4.0
 ) -> torch.Tensor:
