@@ -1265,19 +1265,25 @@ def ball_stop_contact(env: ManagerBasedRlEnv) -> torch.Tensor:
   return flag.float()
 
 
-def ball_behind_start(env: ManagerBasedRlEnv, ball: Entity, env_ids=slice(None)) -> torch.Tensor:
-  """True where the ball is behind the robot's START position: projected on
-  the ball's launch direction, it has passed the point where the robot stood
-  at the episode start (``env.bs_start_xy``). Independent of where the robot
-  is or faces now, so stepping back or turning does not move "behind"."""
+def ball_behind_start(
+  env: ManagerBasedRlEnv, ball: Entity, env_ids=slice(None), tol: float = 0.05
+) -> torch.Tensor:
+  """True where the ball is behind the robot's START pose: more than ``tol``
+  meters behind the line through the start position (``env.bs_start_xy``)
+  perpendicular to the start heading (``env.bs_start_fwd``). Uses only the
+  pose at the episode start -- not the ball's launch direction and not where
+  the robot is or faces now, so stepping back or turning does not move
+  "behind". ``tol``: a ball stopped right at the start line (e.g. between
+  the feet) still counts as in front."""
   rel = ball.data.root_link_pos_w[env_ids, :2] - env.bs_start_xy[env_ids]
-  return (rel * env.bs_launch_dir[env_ids]).sum(-1) > 0.0
+  return (rel * env.bs_start_fwd[env_ids]).sum(-1) < -tol
 
 
 def ball_stop_post_contact_ball_speed(
   env: ManagerBasedRlEnv,
   ball_cfg: SceneEntityCfg,
   behind_scale: float = 2.0,
+  behind_tol: float = 0.05,
 ) -> torch.Tensor:
   """After contact: ball speed |v_xy| (m/s), times ``behind_scale`` while
   the ball is behind the robot's start position (``ball_behind_start``), so
@@ -1287,7 +1293,7 @@ def ball_stop_post_contact_ball_speed(
   speed = torch.norm(ball.data.root_link_lin_vel_w[:, :2], dim=-1)
   if not hasattr(env, "bs_start_xy"):
     return torch.zeros_like(speed)
-  behind = ball_behind_start(env, ball)
+  behind = ball_behind_start(env, ball, tol=behind_tol)
   scale = torch.where(behind, torch.full_like(speed, behind_scale), torch.ones_like(speed))
   return speed * scale * _bs_phase_is(env, _BS_CONTACT).float()
 
@@ -1299,6 +1305,33 @@ def ball_stop_post_contact_robot_motion(
   """After contact: |v_xy|^2 + w_z^2 of the base. Use with a negative weight."""
   robot: Entity = env.scene[robot_cfg.name]
   return _base_planar_speed_sq(robot) * _bs_phase_is(env, _BS_CONTACT).float()
+
+
+def ball_stop_post_contact_feet_closed(
+  env: ManagerBasedRlEnv,
+  target_gap: float = 0.093,
+  std: float = 0.03,
+  sole_inset: float = 0.035,
+  robot_cfg: SceneEntityCfg = SceneEntityCfg(
+    "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
+  ),
+) -> torch.Tensor:
+  """After contact: feet close together so the ball cannot end up between
+  the legs. exp(-((gap - target_gap) / std)^2) on the gap between the inner
+  sole edges, measured sideways (across the base heading).
+
+  gap = lateral distance of the two ankle_roll_link origins - 2 * sole_inset
+  (ankle origin -> inner sole edge, 0.025 m capsule offset + 0.01 m radius,
+  piplus.xml). target_gap 0.093 = legs straight down (all joints 0); the
+  home pose has 0.131. 0 in the other phases.
+  """
+  robot: Entity = env.scene[robot_cfg.name]
+  feet = robot.data.body_link_pos_w[:, robot_cfg.body_ids, :2]
+  yaw = robot.data.heading_w
+  lateral = torch.stack([-torch.sin(yaw), torch.cos(yaw)], dim=-1)
+  gap = ((feet[:, 0] - feet[:, 1]) * lateral).sum(-1).abs() - 2.0 * sole_inset
+  r = torch.exp(-((gap - target_gap) / std).square())
+  return r * _bs_phase_is(env, _BS_CONTACT).float()
 
 
 def ball_stop_success(env: ManagerBasedRlEnv) -> torch.Tensor:

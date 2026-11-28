@@ -566,6 +566,8 @@ def _ball_stop_state(env: ManagerBasedRlEnv) -> None:
     env.bs_launch_dir = torch.zeros((n, 2), device=dev)
     env.bs_launch_dir[:, 0] = 1.0
     env.bs_start_xy = torch.zeros((n, 2), device=dev)
+    env.bs_start_fwd = torch.zeros((n, 2), device=dev)
+    env.bs_start_fwd[:, 0] = 1.0
     env.bs_new_contact = torch.zeros(n, dtype=torch.bool, device=dev)
     env.bs_far = torch.zeros(n, dtype=torch.bool, device=dev)
     env.bs_loft = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -674,6 +676,11 @@ def reset_ball_stop(
     # Where the robot stands at the episode start (after RSI): the idle
     # phase penalizes moving away from here (ball_stop_idle_displacement).
     env.bs_start_xy[env_ids] = robot_xy
+    # Heading at the episode start: "ball behind the robot" is judged against
+    # this start pose (ball_behind_start, mdp/rewards.py).
+    env.bs_start_fwd[env_ids] = torch.stack(
+        [torch.cos(robot_yaw), torch.sin(robot_yaw)], dim=-1
+    )
     env.bs_launch_step[env_ids] = torch.round(idle / dt).long()
     env.bs_hold_steps[env_ids] = torch.round(hold / dt).long().clamp(min=1)
     env.bs_phase_steps[env_ids] = 0

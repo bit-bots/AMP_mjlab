@@ -80,15 +80,19 @@ BALL_ARRIVAL_SPEED_RANGE = (0.5, 2.0)
 BALL_AIM_CLIP = None
 # Aim sigma curriculum (m): next stage once at least BALL_AIM_PROMOTE_RATE of
 # the ended episodes were a success with the ball NOT behind the robot's
-# start position at the end (not past it along the launch direction;
-# distance and speed do not matter). The
-# threshold 0.65. Checked every
+# start pose at the end (not more than BALL_BEHIND_TOL behind the line
+# through the start position, perpendicular to the start heading; distance
+# and speed do not matter). Threshold 0.65. Checked every
 # BALL_AIM_EVAL_EPISODES ended episodes (~45 iterations at 4096 envs).
 # Stage 3 keeps sigma 0.5 and adds harder balls (BALL_STAGE_PARAMS).
 BALL_AIM_STD_STAGES = [0.25, 0.375, 0.5, 0.5]
 BALL_AIM_PROMOTE_RATE = 0.65
 BALL_AIM_EVAL_EPISODES = 20_000
 BALL_AIM_STD = BALL_AIM_STD_STAGES[0]
+# "Ball behind the robot" (curriculum + post-contact ball speed penalty):
+# more than this many meters behind the line through the robot's start
+# position, perpendicular to its start heading.
+BALL_BEHIND_TOL = 0.05
 # Stage 3, sampled per ball (the other balls stay as in stage 2):
 # - BALL_FAR_PROB of the balls spawn BALL_FAR_DIST_RANGE m away and arrive
 #   with BALL_FAR_ARRIVAL_SPEED_RANGE m/s (faster than normal).
@@ -331,10 +335,11 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     weight=-10.0,
     params={"tolerance": 0.25},
   )
-  # Ball incoming: move toward the closest point on the ball's path (original
-  # intercept, lateral_only=False). Normalized to [0, 1] (1 at max_speed, or
-  # within on_line_tol of the path). lateral_only=True: only sideways steps
-  # toward where the path crosses the start line count.
+  # Ball incoming: step SIDEWAYS (across the ball's path) toward where the
+  # path crosses the robot's start line; moving along the path earns nothing
+  # (lateral_only=True). Normalized to [0, 1] (1 at max_speed, or on the path
+  # within start_line_tol of the start line). lateral_only=False: original
+  # version, toward the closest point on the path in any direction.
   cfg.rewards["bs_intercept"] = RewardTermCfg(
     func=amp_mdp.ball_stop_intercept,
     weight=2.0,
@@ -342,8 +347,7 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "max_speed": 0.5,
       "on_line_tol": 0.05,
       "start_line_tol": 0.15,
-      # False: original intercept (toward the closest point on the path).
-      "lateral_only": False,
+      "lateral_only": True,
     },
   )
   # First robot-ball contact: one-shot, 250 * 0.02 = 5.
@@ -357,12 +361,31 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.rewards["bs_post_contact_ball_speed"] = RewardTermCfg(
     func=amp_mdp.ball_stop_post_contact_ball_speed,
     weight=-2.0,
-    params={"ball_cfg": copy.deepcopy(_ball), "behind_scale": 2.0},
+    params={
+      "ball_cfg": copy.deepcopy(_ball),
+      "behind_scale": 2.0,
+      "behind_tol": BALL_BEHIND_TOL,
+    },
   )
   # After contact: robot base still moving (|v_xy|^2 + w_z^2).
   cfg.rewards["bs_post_contact_robot_motion"] = RewardTermCfg(
     func=amp_mdp.ball_stop_post_contact_robot_motion,
     weight=-2.0,
+  )
+  # After contact: feet close together (gap between the inner sole edges ~
+  # 9.3 cm, legs straight down), so the ball does not end up between the
+  # legs. Gaussian, std 3 cm; small: <= 1 per second of hold time.
+  cfg.rewards["bs_post_contact_feet_closed"] = RewardTermCfg(
+    func=amp_mdp.ball_stop_post_contact_feet_closed,
+    weight=1.0,
+    params={
+      "target_gap": 0.093,
+      "std": 0.03,
+      "sole_inset": 0.035,
+      "robot_cfg": SceneEntityCfg(
+        "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
+      ),
+    },
   )
   # Hold time after contact passed: one-shot success bonus, 250 * 0.02 = 5.
   cfg.rewards["bs_success"] = RewardTermCfg(
@@ -438,6 +461,7 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "eval_episodes": BALL_AIM_EVAL_EPISODES,
       "ball_name": BALL_NAME,
       "start_stage": 0,
+      "behind_tol": BALL_BEHIND_TOL,
       "stage_params": BALL_STAGE_PARAMS,
     },
   )

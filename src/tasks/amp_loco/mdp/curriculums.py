@@ -231,6 +231,7 @@ def ball_stop_aim_curriculum(
   eval_episodes: int = 20_000,
   ball_name: str = "ball",
   start_stage: int = 0,
+  behind_tol: float = 0.05,
   stage_params: dict[int, dict[str, dict]] | None = None,
 ) -> dict[str, torch.Tensor]:
   """Ball-stopping aim sigma by stages, promoted by performance.
@@ -242,7 +243,8 @@ def ball_stop_aim_curriculum(
 
   An episode counts as good when it ended successfully (``env.bs_success``)
   and at that moment the ball is not behind the robot's START position
-  (``ball_behind_start``: not past it along the launch direction), no
+  (``ball_behind_start``: not more than ``behind_tol`` behind the line
+  through the start position, perpendicular to the start heading), no
   matter where the robot is now. How far in front and how fast it still
   rolls do not matter. All other ended episodes (miss, fall, timeout) count as failures.
 
@@ -275,7 +277,7 @@ def ball_stop_aim_curriculum(
       from .rewards import ball_behind_start
 
       ball = env.scene[ball_name]
-      good = env.bs_success[ids] & ~ball_behind_start(env, ball, ids)
+      good = env.bs_success[ids] & ~ball_behind_start(env, ball, ids, tol=behind_tol)
       env.bs_aim_eps += int(ids.numel())
       env.bs_aim_good += int(good.sum().item())
       if env.bs_aim_eps >= eval_episodes:
