@@ -1359,23 +1359,70 @@ def ball_stop_post_contact_robot_motion(
   return _base_planar_speed_sq(robot) * _bs_phase_is(env, _BS_CONTACT).float()
 
 
-def ball_stop_post_contact_feet_closed(
+def ball_stop_foot_medial_alignment(
   env: ManagerBasedRlEnv,
-  target_gap: float = 0.093,
-  std: float = 0.03,
-  sole_inset: float = 0.035,
+  ball_cfg: SceneEntityCfg,
+  close_dist: float = 0.3,
   robot_cfg: SceneEntityCfg = SceneEntityCfg(
     "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
   ),
 ) -> torch.Tensor:
-  """After contact: feet close together so the ball cannot end up between
-  the legs. exp(-((gap - target_gap) / std)^2) on the gap between the inner
-  sole edges, measured sideways (across the base heading).
+  """Ball stop version of the kick's ``foot_medial_alignment_penalty``:
+  ``1 - cos`` between the medial (inside) axis of the foot NEAREST to the
+  ball and the foot->ball direction (0 = inside of the foot faces the ball,
+  1 = front/back, 2 = outside). Only the nearer foot counts (the other one
+  is not penalized for facing away), only while that foot is within
+  ``close_dist`` of the ball and only in the incoming and contact phases.
+  ``robot_cfg``: the two foot bodies; medial sign -1 for "l_*", +1 otherwise
+  (see ``foot_medial_alignment``). Use with a negative weight."""
+  robot: Entity = env.scene[robot_cfg.name]
+  ball: Entity = env.scene[ball_cfg.name]
+  ball_xy = ball.data.root_link_pos_w[:, :2]
+  ids = robot_cfg.body_ids
+  costs, dists = [], []
+  for i in range(2):
+    # body_ids come in model order, not in the order of body_names: take the
+    # medial sign from the resolved body's name.
+    sign = -1.0 if robot.body_names[ids[i]].startswith("l_") else 1.0
+    pos = robot.data.body_link_pos_w[:, ids[i], :2]
+    quat = robot.data.body_link_quat_w[:, ids[i]]
+    align = foot_medial_alignment(pos, quat, ball_xy, sign)
+    costs.append(1.0 - torch.clamp(align, -1.0, 1.0))
+    dists.append(torch.norm(ball_xy - pos, dim=-1))
+  left_nearer = dists[0] <= dists[1]
+  cost = torch.where(left_nearer, costs[0], costs[1])
+  dist = torch.where(left_nearer, dists[0], dists[1])
+  phase_ok = _bs_phase_is(env, _BS_INCOMING) | _bs_phase_is(env, _BS_CONTACT)
+  return cost * ((dist < close_dist) & phase_ok).float()
 
-  gap = lateral distance of the two ankle_roll_link origins - 2 * sole_inset
-  (ankle origin -> inner sole edge, 0.025 m capsule offset + 0.01 m radius,
-  piplus.xml). target_gap 0.093 = legs straight down (all joints 0); the
-  home pose has 0.131. 0 in the other phases.
+
+def ball_stop_feet_closed(
+  env: ManagerBasedRlEnv,
+  target_gap: float = 0.093,
+  std: float = 0.03,
+  sole_inset: float = 0.035,
+  gate_full_dist: float = 0.10,
+  gate_zero_dist: float = 0.50,
+  robot_cfg: SceneEntityCfg = SceneEntityCfg(
+    "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
+  ),
+) -> torch.Tensor:
+  """Feet close together so the ball cannot end up between the legs.
+
+  exp(-((gap - target_gap) / std)^2) on the gap between the inner sole
+  edges, measured sideways (across the base heading): gap = lateral distance
+  of the two ankle_roll_link origins - 2 * sole_inset (ankle origin -> inner
+  sole edge, 0.025 m capsule offset + 0.01 m radius, piplus.xml).
+  target_gap 0.093 = legs straight down (all joints 0); the home pose has
+  0.131.
+
+  Gated by how close the robot is to the ball's path: ``g = 1 -
+  smoothstep(gate_full_dist, gate_zero_dist, r)``, ``r`` = lateral distance
+  of the feet midpoint to the ball's line (env.bs_launch_origin/dir). So 1
+  within 10 cm of the line, fading to 0 at 50 cm. Before the launch (idle)
+  the line is the planned one through the start position, so a robot that
+  already stands on it gets the reward from the start; after the launch it
+  is the actual (aimed) line. After the first contact g = 1.
   """
   robot: Entity = env.scene[robot_cfg.name]
   feet = robot.data.body_link_pos_w[:, robot_cfg.body_ids, :2]
@@ -1383,7 +1430,15 @@ def ball_stop_post_contact_feet_closed(
   lateral = torch.stack([-torch.sin(yaw), torch.cos(yaw)], dim=-1)
   gap = ((feet[:, 0] - feet[:, 1]) * lateral).sum(-1).abs() - 2.0 * sole_inset
   r = torch.exp(-((gap - target_gap) / std).square())
-  return r * _bs_phase_is(env, _BS_CONTACT).float()
+  if not hasattr(env, "bs_launch_origin"):
+    return torch.zeros_like(r)
+  mid = feet.mean(dim=1)
+  o, d = env.bs_launch_origin, env.bs_launch_dir
+  rel = mid - o
+  dist_line = (rel[:, 0] * d[:, 1] - rel[:, 1] * d[:, 0]).abs()
+  g = 1.0 - _smoothstep(gate_full_dist, gate_zero_dist, dist_line)
+  g = torch.where(_bs_phase_is(env, _BS_CONTACT), torch.ones_like(g), g)
+  return r * g
 
 
 def ball_stop_success(env: ManagerBasedRlEnv) -> torch.Tensor:

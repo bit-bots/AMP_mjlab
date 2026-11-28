@@ -394,18 +394,39 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     func=amp_mdp.ball_stop_post_contact_robot_motion,
     weight=-2.0,
   )
-  # After contact: feet close together (gap between the inner sole edges ~
-  # 9.3 cm, legs straight down), so the ball does not end up between the
-  # legs. Gaussian, std 3 cm; small: <= 1 per second of hold time.
-  cfg.rewards["bs_post_contact_feet_closed"] = RewardTermCfg(
-    func=amp_mdp.ball_stop_post_contact_feet_closed,
+  # Feet close together (gap between the inner sole edges ~9.3 cm, legs
+  # straight down), so the ball does not end up between the legs. Gaussian,
+  # std 3 cm, times a gate on the lateral distance of the feet to the ball's
+  # line: full within 10 cm, 0 beyond 50 cm (smoothstep), always full after
+  # contact. Also in idle (planned line through the start position), so a
+  # robot already on the line gets it from the start. <= 1 per second.
+  cfg.rewards["bs_feet_closed"] = RewardTermCfg(
+    func=amp_mdp.ball_stop_feet_closed,
     weight=1.0,
     params={
       "target_gap": 0.093,
       "std": 0.03,
       "sole_inset": 0.035,
+      "gate_full_dist": 0.10,
+      "gate_zero_dist": 0.50,
       "robot_cfg": SceneEntityCfg(
         "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
+      ),
+    },
+  )
+  # Inside of the foot toward the ball (as foot_ball_alignment_* in the kick
+  # env, weight -0.5 there): 1 - cos(medial axis, foot->ball) of the foot
+  # nearest to the ball, while it is within 0.3 m (kick: 0.9 m; smaller here
+  # so it does not fight the feet-closed stance while the ball is still far),
+  # incoming + contact phases. <= 1 per second when facing the ball frontally.
+  cfg.rewards["bs_foot_medial_alignment"] = RewardTermCfg(
+    func=amp_mdp.ball_stop_foot_medial_alignment,
+    weight=-0.5,
+    params={
+      "ball_cfg": copy.deepcopy(_ball),
+      "close_dist": 0.3,
+      "robot_cfg": SceneEntityCfg(
+        "robot", body_names=(LEFT_FOOT_SUBTREE, RIGHT_FOOT_SUBTREE)
       ),
     },
   )
