@@ -526,6 +526,12 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     _stage = min(int(os.environ.get("PLAY_AIM_STAGE", "0")), len(BALL_AIM_STD_STAGES) - 1)
     cfg.curriculum["ball_aim_std"].params["start_stage"] = _stage
     cfg.events["ball_stop_cycle"].params["aim_std"] = BALL_AIM_STD_STAGES[_stage]
+    # Extra params of the stage (far / lofted balls) from the first ball on,
+    # not only after the first curriculum call.
+    for _st in sorted(BALL_STAGE_PARAMS):
+      if _st <= _stage:
+        for _event, _params in BALL_STAGE_PARAMS[_st].items():
+          cfg.events[_event].params.update(_params)
     # Ghost ball at the position the actor observes (noise + delay).
     cfg.scene.entities["ball_ghost"] = get_ball_ghost_cfg()
     cfg.events["ball_obs_ghost"] = EventTermCfg(
