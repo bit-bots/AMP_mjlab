@@ -64,10 +64,10 @@ from src.tasks.amp_loco.mdp.terrain import (
 # Spawn distance from the robot base (m).
 BALL_SPAWN_DIST_RANGE = (2.0, 4.0)
 # Bearing of the spawn point from the robot's heading, +/- deg (0 = straight
-# in front). Set by the ball_bearing curriculum below from these stages:
-# (iteration, bearing_deg). Only "from the front" for now; add stages later,
-# e.g. [(0, 0.0), (5000, 30.0), (10000, 90.0)].
-BALL_BEARING_STAGES = [(0, 0.0)]
+# in front), per stage of the ball_aim_std curriculum (via BALL_STAGE_PARAMS):
+# the ball comes more and more from the side. It is still aimed at the robot
+# (plus the lateral aim offset, perpendicular to its path).
+BALL_BEARING_DEG_STAGES = [0.0, 15.0, 30.0, 45.0]
 # Robot stands still this long (s) before the ball is launched. Was
 # (1.0, 3.0); shortened so the ball does not just lie there for long.
 BALL_IDLE_TIME_RANGE_S = (0.2, 0.6)
@@ -129,8 +129,11 @@ BALL_LOFT_PROB = 0.15
 BALL_LOFT_ANGLE_DEG_RANGE = (10.0, 25.0)
 BALL_LOFT_SPEED_SCALE_RANGE = (1.2, 1.5)
 BALL_STAGE_PARAMS = {
+  0: {"reset_ball": {"spawn_bearing_deg": BALL_BEARING_DEG_STAGES[0]}},
+  1: {"reset_ball": {"spawn_bearing_deg": BALL_BEARING_DEG_STAGES[1]}},
+  2: {"reset_ball": {"spawn_bearing_deg": BALL_BEARING_DEG_STAGES[2]}},
   3: {
-    "reset_ball": {"far_prob": BALL_FAR_PROB},
+    "reset_ball": {"far_prob": BALL_FAR_PROB, "spawn_bearing_deg": BALL_BEARING_DEG_STAGES[3]},
     "ball_stop_cycle": {"loft_prob": BALL_LOFT_PROB},
   },
 }
@@ -487,7 +490,7 @@ def piplus_amp_ball_stop_env_cfg(
       "robot_cfg": SceneEntityCfg("robot"),
       "ball_cfg": copy.deepcopy(_ball),
       "spawn_dist_range": BALL_SPAWN_DIST_RANGE,
-      "spawn_bearing_deg": BALL_BEARING_STAGES[0][1],
+      "spawn_bearing_deg": BALL_BEARING_DEG_STAGES[0],  # set by the ball_aim_std curriculum
       "idle_time_range_s": BALL_IDLE_TIME_RANGE_S,
       "hold_time_range_s": BALL_HOLD_TIME_RANGE_S,
       "far_prob": 0.0,  # set by the ball_aim_std curriculum (stage 3)
@@ -523,16 +526,6 @@ def piplus_amp_ball_stop_env_cfg(
       # Ball farther than this from the robot while incoming = miss; above
       # the far spawn distance.
       "miss_max_dist": 8.0,
-    },
-  )
-
-  # --- Curriculum: direction the ball comes from ------------------------------
-  cfg.curriculum["ball_bearing"] = CurriculumTermCfg(
-    func=amp_mdp.stage_event_param,
-    params={
-      "event_name": "reset_ball",
-      "param_name": "spawn_bearing_deg",
-      "stages": [(it * 24, deg) for it, deg in BALL_BEARING_STAGES],
     },
   )
 

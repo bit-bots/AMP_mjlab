@@ -575,6 +575,8 @@ def _ball_stop_state(env: ManagerBasedRlEnv) -> None:
     env.bs_missed = torch.zeros(n, dtype=torch.bool, device=dev)
     # Lateral aim offset (m) of the current ball, set at the launch.
     env.bs_aim_offset = torch.zeros(n, device=dev)
+    # Bearing (deg) of the ball's start position from the robot heading.
+    env.bs_spawn_bearing_deg = torch.zeros(n, device=dev)
     # Random ball respawn (see reset_ball_stop): episode step of the respawn
     # (-1 = none) and a flag that is True in the step after a respawn.
     env.bs_respawn_step = torch.full((n,), -1, dtype=torch.long, device=dev)
@@ -691,7 +693,9 @@ def reset_ball_stop(
     env.bs_far[env_ids] = far
     env.bs_loft[env_ids] = False
     half = math.radians(spawn_bearing_deg)
-    bearing = robot_yaw + sample_uniform(-half, half, (n,), device=dev)
+    rel_bearing = sample_uniform(-half, half, (n,), device=dev)
+    env.bs_spawn_bearing_deg[env_ids] = torch.rad2deg(rel_bearing)
+    bearing = robot_yaw + rel_bearing
     to_spawn = torch.stack([torch.cos(bearing), torch.sin(bearing)], dim=-1)
 
     radius = env.sim.model.geom_size[
