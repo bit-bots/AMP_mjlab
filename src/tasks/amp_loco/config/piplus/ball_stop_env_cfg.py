@@ -121,6 +121,10 @@ BALL_LOW_FRICTION_FACTOR = 3.0
 # Actor ball position noise: std = base + per_m * distance (m).
 BALL_OBS_STD_BASE = 0.0175  # = kick env std
 BALL_OBS_STD_PER_M = 0.02
+# The total xy noise is shaped as an ellipse along the line of sight:
+# std radial / std tangential (distance is harder to estimate than the
+# left/right offset on the real robot). Same total variance as before.
+BALL_OBS_RADIAL_TANGENTIAL_RATIO = 2.0
 
 # Reference clips for RSI (reset_from_motion), subfolder of
 # src/assets/motions/piplus/amp/. Keep it the same as the AMP discriminator's
@@ -293,6 +297,7 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "std_per_m": BALL_OBS_STD_PER_M,
       "range_noise_std": 0.01,
       "bearing_noise_std_deg": 2.0,
+      "radial_tangential_ratio": BALL_OBS_RADIAL_TANGENTIAL_RATIO,
       "max_lag": BALL_OBS_MAX_LAG_STEPS,
     },
   )

@@ -155,6 +155,7 @@ def object_pos_b_noisy(
     range_noise_std: float = 0.2,
     bearing_noise_std_deg: float = 5.0,
     std_per_m: float = 0.0,
+    radial_tangential_ratio: float = 1.0,
 ) -> torch.Tensor:
     """Actor-only noisy variant of ``object_pos_b``: much noisier during the
     post-kick phase (``timer_attr`` on ``env`` > 0, see ``kick_state_obs``)
@@ -183,18 +184,26 @@ def object_pos_b_noisy(
     ``std_per_m``: the isotropic std grows by this much per meter of true
     horizontal range (``std + std_per_m * r``), so a far ball is noisier
     than a close one. 0 (default) keeps the std flat.
+
+    ``radial_tangential_ratio`` q: shapes the xy noise as an ellipse around
+    the robot -> ball direction. The xy error of all sources above (range,
+    bearing, isotropic) is split into a radial (along the line of sight) and
+    a tangential part, and both are scaled so that the expected total xy
+    variance stays the same while std_radial / std_tangential = q (q > 1:
+    distance is less certain than left/right, as for the real camera).
+    1 (default) keeps the noise as it is. The z noise is not changed.
     """
     pos_b = object_pos_b(env, object_cfg, anchor_cfg)
 
     xy = pos_b[:, :2]
     r = torch.norm(xy, dim=-1)
     theta = torch.atan2(xy[:, 1], xy[:, 0])
+    bearing_std = math.radians(bearing_noise_std_deg)
     r_noisy = r * (1.0 + torch.randn_like(r) * range_noise_std)
-    theta_noisy = theta + torch.randn_like(theta) * math.radians(bearing_noise_std_deg)
+    theta_noisy = theta + torch.randn_like(theta) * bearing_std
     xy_noisy = torch.stack(
         [r_noisy * torch.cos(theta_noisy), r_noisy * torch.sin(theta_noisy)], dim=-1
     )
-    pos_b = torch.cat([xy_noisy, pos_b[:, 2:]], dim=-1)
 
     timer = getattr(env, timer_attr, None)
     if timer is None:
@@ -207,7 +216,25 @@ def object_pos_b_noisy(
         torch.full_like(pos_b[:, 0], std),
     )
     sigma = sigma + std_per_m * r
-    return pos_b + torch.randn_like(pos_b) * sigma.unsqueeze(-1)
+    noise = torch.randn_like(pos_b) * sigma.unsqueeze(-1)
+    err_xy = xy_noisy - xy + noise[:, :2]
+
+    if radial_tangential_ratio != 1.0:
+        # Unit vectors along / across the line of sight.
+        e_r = torch.stack([torch.cos(theta), torch.sin(theta)], dim=-1)
+        e_t = torch.stack([-torch.sin(theta), torch.cos(theta)], dim=-1)
+        err_r = (err_xy * e_r).sum(-1)
+        err_t = (err_xy * e_t).sum(-1)
+        # Expected variances of the two parts (small-angle bearing error).
+        var_r = sigma.square() + (r * range_noise_std).square()
+        var_t = sigma.square() + (r * bearing_std).square()
+        total = var_r + var_t
+        q2 = radial_tangential_ratio**2
+        scale_r = torch.sqrt(total * q2 / (1.0 + q2) / var_r.clamp(min=1e-12))
+        scale_t = torch.sqrt(total / (1.0 + q2) / var_t.clamp(min=1e-12))
+        err_xy = (err_r * scale_r).unsqueeze(-1) * e_r + (err_t * scale_t).unsqueeze(-1) * e_t
+
+    return torch.cat([xy + err_xy, pos_b[:, 2:] + noise[:, 2:]], dim=-1)
 
 
 def object_pos_b_noisy_delayed_world(
