@@ -89,6 +89,18 @@ BALL_AIM_STD_STAGES = [0.25, 0.375, 0.5, 0.5]
 BALL_AIM_PROMOTE_RATE = 0.65
 BALL_AIM_EVAL_EPISODES = 20_000
 BALL_AIM_STD = BALL_AIM_STD_STAGES[0]
+# Robustness, per ball (no own rewards, see reset_ball_stop in mdp/events.py):
+# - the ball is put back to a new start position (a new ball) at a random
+#   time after its launch, before any contact;
+# - a second, fake ball appears in the actor observation only (a false
+#   detection) somewhere in front of the robot, for a short time.
+BALL_RESPAWN_PROB = 0.01
+BALL_RESPAWN_DELAY_RANGE_S = (0.0, 2.0)
+BALL_DISTRACTOR_PROB = 0.01
+BALL_DISTRACTOR_START_RANGE_S = (0.0, 3.0)
+BALL_DISTRACTOR_DURATION_RANGE_S = (0.2, 1.0)
+BALL_DISTRACTOR_DIST_RANGE = (0.5, 5.0)
+BALL_DISTRACTOR_HALF_FOV_DEG = 45.0
 # "Ball behind the robot" (curriculum + post-contact ball speed penalty):
 # more than this many meters behind the line through the robot's start
 # position, perpendicular to its start heading.
@@ -467,6 +479,13 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "hold_time_range_s": BALL_HOLD_TIME_RANGE_S,
       "far_prob": 0.0,  # set by the ball_aim_std curriculum (stage 3)
       "far_dist_range": BALL_FAR_DIST_RANGE,
+      "respawn_prob": BALL_RESPAWN_PROB,
+      "respawn_delay_range_s": BALL_RESPAWN_DELAY_RANGE_S,
+      "distractor_prob": BALL_DISTRACTOR_PROB,
+      "distractor_start_range_s": BALL_DISTRACTOR_START_RANGE_S,
+      "distractor_duration_range_s": BALL_DISTRACTOR_DURATION_RANGE_S,
+      "distractor_dist_range": BALL_DISTRACTOR_DIST_RANGE,
+      "distractor_half_fov_deg": BALL_DISTRACTOR_HALF_FOV_DEG,
     },
   )
   cfg.events["ball_stop_cycle"] = EventTermCfg(

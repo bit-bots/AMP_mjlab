@@ -255,6 +255,10 @@ def object_pos_b_noisy_delayed_world(
     turning robot would see a ball that is not where it really was. The
     delayed world position is kept in ``env.ball_obs_delayed_w`` (viewer ghost).
     The history is refilled with the current measurement after a reset.
+
+    Distractor (``env.bs_distractor_*``, ball stop only): in its time window
+    the measurement is replaced by a second, fake ball. Actor only; the
+    critic and the rewards use the real ball.
     """
     anchor: Entity = env.scene[anchor_cfg.name]
     anchor_pos_w = anchor.data.body_link_pos_w[:, anchor_cfg.body_ids[0]]
@@ -262,6 +266,17 @@ def object_pos_b_noisy_delayed_world(
 
     pos_b = object_pos_b_noisy(env, object_cfg, anchor_cfg, **noise_kwargs)
     pos_w = anchor_pos_w + quat_apply(anchor_quat_w, pos_b)
+
+    # Distractor ball (ball stop, see reset_ball_stop): while active, the
+    # measurement is the distractor position with the same noise as the ball.
+    start = getattr(env, "bs_distractor_start", None)
+    if start is not None:
+        step = env.episode_length_buf
+        active = (start >= 0) & (step >= start) & (step < env.bs_distractor_end)
+        if active.any():
+            true_w = env.scene[object_cfg.name].data.root_link_pos_w
+            fake_w = env.bs_distractor_pos_w + (pos_w - true_w)
+            pos_w = torch.where(active.unsqueeze(-1), fake_w, pos_w)
 
     hist = getattr(env, "_ball_obs_hist_w", None)
     if hist is None:

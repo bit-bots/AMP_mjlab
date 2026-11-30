@@ -1326,6 +1326,10 @@ def ball_stop_behind_shaping(
   # First step of an episode: the stored potential is from the last
   # episode's terminal state (rewards are computed before the reset).
   first = env.episode_length_buf <= 1
+  # After a ball respawn (ball_stop_cycle) the start line is new as well.
+  respawned = getattr(env, "bs_respawned", None)
+  if respawned is not None:
+    first = first | respawned
   prev = torch.where(first, phi, prev)
   env.bs_behind_phi_prev = phi.clone()
   return (gamma * phi - prev) / env.step_dt

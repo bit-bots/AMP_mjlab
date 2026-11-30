@@ -573,6 +573,15 @@ def _ball_stop_state(env: ManagerBasedRlEnv) -> None:
     env.bs_loft = torch.zeros(n, dtype=torch.bool, device=dev)
     env.bs_success = torch.zeros(n, dtype=torch.bool, device=dev)
     env.bs_missed = torch.zeros(n, dtype=torch.bool, device=dev)
+    # Random ball respawn (see reset_ball_stop): episode step of the respawn
+    # (-1 = none) and a flag that is True in the step after a respawn.
+    env.bs_respawn_step = torch.full((n,), -1, dtype=torch.long, device=dev)
+    env.bs_respawned = torch.zeros(n, dtype=torch.bool, device=dev)
+    # Distractor ball (actor observation only, see object_pos_b_noisy_delayed_world):
+    # episode steps [start, end) where the actor sees it instead of the ball.
+    env.bs_distractor_start = torch.full((n,), -1, dtype=torch.long, device=dev)
+    env.bs_distractor_end = torch.full((n,), -1, dtype=torch.long, device=dev)
+    env.bs_distractor_pos_w = torch.zeros((n, 3), device=dev)
 
 
 def _ball_launch_speed(
@@ -617,6 +626,14 @@ def reset_ball_stop(
     spawn_height_margin: float = 0.002,
     far_prob: float = 0.0,
     far_dist_range: tuple[float, float] = (4.0, 6.0),
+    respawn_prob: float = 0.0,
+    respawn_delay_range_s: tuple[float, float] = (0.0, 2.0),
+    distractor_prob: float = 0.0,
+    distractor_start_range_s: tuple[float, float] = (0.0, 3.0),
+    distractor_duration_range_s: tuple[float, float] = (0.2, 1.0),
+    distractor_dist_range: tuple[float, float] = (0.5, 5.0),
+    distractor_half_fov_deg: float = 45.0,
+    mid_episode: bool = False,
 ) -> None:
     """Reset event: put the ball at rest ``spawn_dist_range`` meters from the
     robot, at a bearing within +/- ``spawn_bearing_deg`` of the robot's
@@ -628,9 +645,26 @@ def reset_ball_stop(
     ``far_dist_range`` meters away instead and is marked ``env.bs_far``;
     ``ball_stop_cycle`` launches those faster.
 
+    Robustness (no own rewards):
+
+    - ``respawn_prob``: per ball, the ball is put back to a new start
+      position ``respawn_delay_range_s`` seconds after its launch, if the
+      robot has not touched it by then (``ball_stop_cycle`` calls this
+      function again with ``mid_episode=True``). It is a new ball: new start
+      pose of the robot, new idle phase and launch.
+    - ``distractor_prob``: per ball, a second ball appears for the actor only
+      (not in the physics, not in the rewards or the critic): from
+      ``distractor_start_range_s`` seconds after the episode start, for
+      ``distractor_duration_range_s`` seconds, the actor observes a ball that
+      lies ``distractor_dist_range`` meters away within +/-
+      ``distractor_half_fov_deg`` of the robot's start heading (a false
+      detection, see ``object_pos_b_noisy_delayed_world``).
+
     Must run after ``reset_from_motion`` (event dict order). Forces a
     ``sim.forward()`` to read the robot pose just written there (see
-    ``reset_ball_near_robot``).
+    ``reset_ball_near_robot``). ``mid_episode=True`` (respawn from the step
+    event) skips the forward, the pose is current there, and moves the
+    schedule to the current episode step.
     """
     if env_ids is None:
         env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
@@ -638,8 +672,9 @@ def reset_ball_stop(
     if n == 0:
         return
     _ball_stop_state(env)
-    env.scene.write_data_to_sim()
-    env.sim.forward()
+    if not mid_episode:
+        env.scene.write_data_to_sim()
+        env.sim.forward()
     robot: Entity = env.scene[robot_cfg.name]
     ball: Entity = env.scene[ball_cfg.name]
     dev = env.device
@@ -690,6 +725,39 @@ def reset_ball_stop(
     env.bs_success[env_ids] = False
     env.bs_missed[env_ids] = False
 
+    # --- robustness schedules (episode steps) ----------------------------------
+    respawn = torch.rand(n, device=dev) < respawn_prob
+    delay = sample_uniform(respawn_delay_range_s[0], respawn_delay_range_s[1], (n,), device=dev)
+    env.bs_respawn_step[env_ids] = torch.where(
+        respawn,
+        env.bs_launch_step[env_ids] + torch.round(delay / dt).long(),
+        torch.full_like(env.bs_launch_step[env_ids], -1),
+    )
+    distract = torch.rand(n, device=dev) < distractor_prob
+    start = torch.round(
+        sample_uniform(distractor_start_range_s[0], distractor_start_range_s[1], (n,), device=dev) / dt
+    ).long()
+    length = torch.round(
+        sample_uniform(
+            distractor_duration_range_s[0], distractor_duration_range_s[1], (n,), device=dev
+        ) / dt
+    ).long().clamp(min=1)
+    none = torch.full_like(start, -1)
+    env.bs_distractor_start[env_ids] = torch.where(distract, start, none)
+    env.bs_distractor_end[env_ids] = torch.where(distract, start + length, none)
+    d_dist = sample_uniform(distractor_dist_range[0], distractor_dist_range[1], (n,), device=dev)
+    d_half = math.radians(distractor_half_fov_deg)
+    d_bearing = robot_yaw + sample_uniform(-d_half, d_half, (n,), device=dev)
+    env.bs_distractor_pos_w[env_ids, 0] = robot_xy[:, 0] + d_dist * torch.cos(d_bearing)
+    env.bs_distractor_pos_w[env_ids, 1] = robot_xy[:, 1] + d_dist * torch.sin(d_bearing)
+    env.bs_distractor_pos_w[env_ids, 2] = pose[:, 2]
+
+    if mid_episode:
+        # The schedule above counts from the episode start: move it to now.
+        now = env.episode_length_buf[env_ids]
+        env.bs_launch_step[env_ids] += now
+        for buf in (env.bs_respawn_step, env.bs_distractor_start, env.bs_distractor_end):
+            buf[env_ids] = torch.where(buf[env_ids] >= 0, buf[env_ids] + now, buf[env_ids])
 
 def ball_stop_cycle(
     env: ManagerBasedRlEnv,
@@ -709,6 +777,7 @@ def ball_stop_cycle(
     miss_stop_speed: float = 0.05,
     miss_min_time_s: float = 0.5,
     miss_max_dist: float = 6.0,
+    reset_event_name: str = "reset_ball",
 ) -> None:
     """Step event: advance the ball-stopping phases (see the section comment).
 
@@ -730,6 +799,11 @@ def ball_stop_cycle(
     - Incoming -> ``env.bs_missed`` when the ball is ``miss_pass_dist`` past
       the robot along its path, slower than ``miss_stop_speed`` after
       ``miss_min_time_s``, or farther than ``miss_max_dist`` from the robot.
+    - Respawn (``env.bs_respawn_step``, drawn by ``reset_ball_stop``): before
+      any contact, the ball is placed anew by the ``reset_event_name`` event
+      (with its current params) and ``env.bs_respawned`` is set for the next
+      step (the rewards run before this event, see mdp/rewards.py).
+
     """
     del env_ids
     _ball_stop_state(env)
@@ -741,7 +815,26 @@ def ball_stop_cycle(
     # contact sensor data still comes from the previous episode.
     fresh = env.episode_length_buf == 0
     env.bs_new_contact[:] = False
+    env.bs_respawned[:] = False
     env.bs_phase_steps += 1
+
+    # --- respawn (before any contact) -------------------------------------------
+    due = (
+        (env.bs_respawn_step >= 0)
+        & (env.episode_length_buf >= env.bs_respawn_step)
+        & ~fresh
+    )
+    if due.any():
+        not_touched = (env.bs_phase == BS_IDLE) | (env.bs_phase == BS_INCOMING)
+        env.bs_respawn_step[due & ~not_touched] = -1
+        ids = (due & not_touched).nonzero(as_tuple=False).squeeze(-1)
+        if ids.numel() > 0:
+            reset_cfg = env.event_manager.get_term_cfg(reset_event_name)
+            reset_cfg.func(env, ids, **{**reset_cfg.params, "mid_episode": True})
+            env.bs_respawned[ids] = True
+            # These envs are idle again with a launch step in the future, so
+            # the contact / miss / launch checks below (which still read the
+            # old ball pose) do not act on them in this step.
 
     robot_xy = robot.data.root_link_pos_w[:, :2]
     ball_xy = ball.data.root_link_pos_w[:, :2]
