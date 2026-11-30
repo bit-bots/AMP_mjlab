@@ -669,6 +669,8 @@ def reset_ball_stop(
     ``reset_ball_near_robot``). ``mid_episode=True`` (respawn from the step
     event) skips the forward, the pose is current there, and moves the
     schedule to the current episode step.
+
+    Eval overrides: ``env.bs_force_far`` (bool per env) replaces the far draw.
     """
     if env_ids is None:
         env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
@@ -687,6 +689,9 @@ def reset_ball_stop(
     robot_yaw = robot.data.heading_w[env_ids]
     dist = sample_uniform(spawn_dist_range[0], spawn_dist_range[1], (n,), device=dev)
     far = torch.rand(n, device=dev) < far_prob
+    force_far = getattr(env, "bs_force_far", None)
+    if force_far is not None:
+        far = force_far[env_ids].clone()
     if far.any():
         far_dist = sample_uniform(far_dist_range[0], far_dist_range[1], (n,), device=dev)
         dist = torch.where(far, far_dist, dist)
@@ -857,6 +862,8 @@ def ball_stop_cycle(
       (with its current params) and ``env.bs_respawned`` is set for the next
       step (the rewards run before this event, see mdp/rewards.py).
 
+    Eval overrides: ``env.bs_force_offset`` (m per env) replaces the aim draw,
+    ``env.bs_force_loft`` (bool per env) the loft draw.
     """
     del env_ids
     _ball_stop_state(env)
@@ -925,6 +932,9 @@ def ball_stop_cycle(
     offset = _sample_aim_offset(
         n, dev, aim_dist, aim_std, aim_clip, aim_bound, aim_bound_prev, aim_mix, aim_center_std
     )
+    force_offset = getattr(env, "bs_force_offset", None)
+    if force_offset is not None:
+        offset = force_offset[ids].clone()
     env.bs_aim_offset[ids] = offset
     path = to_robot + lateral * offset.unsqueeze(-1)
     path_len = torch.norm(path, dim=-1).clamp(min=1e-6)
@@ -938,6 +948,9 @@ def ball_stop_cycle(
         v_arr = torch.where(far, v_far, v_arr)
     speed, radius = _ball_launch_speed(env, ids, ball, path_len, v_arr, max_launch_speed)
     loft = (torch.rand(n, device=dev) < loft_prob) & ~far
+    force_loft = getattr(env, "bs_force_loft", None)
+    if force_loft is not None:
+        loft = force_loft[ids] & ~far
     env.bs_loft[ids] = loft
     if loft.any():
         scale = sample_uniform(
