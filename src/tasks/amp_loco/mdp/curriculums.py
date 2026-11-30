@@ -233,8 +233,20 @@ def ball_stop_aim_curriculum(
   start_stage: int = 0,
   behind_tol: float = 0.05,
   stage_params: dict[int, dict[str, dict]] | None = None,
+  stage_param: str = "aim_std",
+  prev_stage_param: str | None = None,
+  promote_on_band: bool = False,
 ) -> dict[str, torch.Tensor]:
-  """Ball-stopping aim sigma by stages, promoted by performance.
+  """Ball-stopping aim spread by stages, promoted by performance.
+
+  ``stage_param``: the event param the stages set, ``aim_std`` (Gaussian
+  sigma) or ``aim_bound`` (bound b of the "mixture" aim distribution, see
+  ``_sample_aim_offset`` in mdp/events.py). ``prev_stage_param``: if set,
+  gets the value of the stage before (0 in stage 0), e.g. ``aim_bound_prev``
+  for the newest band. ``promote_on_band``: count only the balls whose aim
+  offset (``env.bs_aim_offset``) is in the newest band [prev, current] for
+  the promotion, so the stage goes up when the new, wider balls work, not
+  when the easy ones in the middle do.
 
   ``stage_params``: {stage: {event name: {param: value}}}, extra event
   params from that stage on (each stage applies all entries <= itself, in
@@ -261,7 +273,9 @@ def ball_stop_aim_curriculum(
   params = env.event_manager.get_term_cfg(event_name).params
 
   def _apply(stage: int) -> None:
-    params["aim_std"] = stages[stage]
+    params[stage_param] = stages[stage]
+    if prev_stage_param is not None:
+      params[prev_stage_param] = stages[stage - 1] if stage > 0 else 0.0
     for st in sorted((stage_params or {}).keys()):
       if st > stage:
         break
@@ -278,6 +292,11 @@ def ball_stop_aim_curriculum(
 
       ball = env.scene[ball_name]
       good = env.bs_success[ids] & ~ball_behind_start(env, ball, ids, tol=behind_tol)
+      if promote_on_band and prev_stage_param is not None and hasattr(env, "bs_aim_offset"):
+        lo = stages[env.bs_aim_stage - 1] if env.bs_aim_stage > 0 else 0.0
+        in_band = env.bs_aim_offset[ids].abs() >= lo
+        good = good[in_band]
+        ids = ids[in_band]
       env.bs_aim_eps += int(ids.numel())
       env.bs_aim_good += int(good.sum().item())
       if env.bs_aim_eps >= eval_episodes:
@@ -290,6 +309,6 @@ def ball_stop_aim_curriculum(
 
   return {
     "stage": torch.tensor(float(env.bs_aim_stage)),
-    "aim_std": torch.tensor(float(stages[env.bs_aim_stage])),
+    stage_param: torch.tensor(float(stages[env.bs_aim_stage])),
     "not_behind_rate": torch.tensor(float(env.bs_aim_last_rate)),
   }

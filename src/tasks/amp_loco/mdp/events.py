@@ -573,6 +573,8 @@ def _ball_stop_state(env: ManagerBasedRlEnv) -> None:
     env.bs_loft = torch.zeros(n, dtype=torch.bool, device=dev)
     env.bs_success = torch.zeros(n, dtype=torch.bool, device=dev)
     env.bs_missed = torch.zeros(n, dtype=torch.bool, device=dev)
+    # Lateral aim offset (m) of the current ball, set at the launch.
+    env.bs_aim_offset = torch.zeros(n, device=dev)
     # Random ball respawn (see reset_ball_stop): episode step of the respawn
     # (-1 = none) and a flag that is True in the step after a respawn.
     env.bs_respawn_step = torch.full((n,), -1, dtype=torch.long, device=dev)
@@ -759,6 +761,46 @@ def reset_ball_stop(
         for buf in (env.bs_respawn_step, env.bs_distractor_start, env.bs_distractor_end):
             buf[env_ids] = torch.where(buf[env_ids] >= 0, buf[env_ids] + now, buf[env_ids])
 
+
+def _sample_aim_offset(
+    n: int,
+    device,
+    dist: str,
+    aim_std: float,
+    aim_clip: float | None,
+    aim_bound: float,
+    aim_bound_prev: float,
+    aim_mix: tuple[float, float, float],
+    aim_center_std: float,
+) -> torch.Tensor:
+    """Lateral aim offset (m) of ``n`` balls.
+
+    - ``"gaussian"``: N(0, ``aim_std``), clipped to +/- ``aim_clip`` unless None.
+    - ``"mixture"``: with the weights ``aim_mix`` = (full, band, center):
+      full: uniform in [-b, b] (``b`` = ``aim_bound``);
+      band: uniform in the newest band b_prev <= |offset| <= b
+      (``aim_bound_prev``, set by the curriculum), random sign;
+      center: N(0, ``aim_center_std``) clipped to [-b, b].
+      ``aim_mix=(1, 0, 0)`` is plain uniform.
+    """
+    if dist == "gaussian":
+        offset = torch.randn(n, device=device) * aim_std
+        if aim_clip is not None:
+            offset = offset.clamp(-aim_clip, aim_clip)
+        return offset
+    if dist != "mixture":
+        raise ValueError(f"aim_dist must be 'gaussian' or 'mixture', got {dist!r}")
+    b = float(aim_bound)
+    b_prev = min(max(float(aim_bound_prev), 0.0), b)
+    w = torch.tensor(aim_mix, dtype=torch.float32, device=device).clamp(min=0.0)
+    kind = torch.multinomial(w / w.sum(), n, replacement=True)
+    full = sample_uniform(-b, b, (n,), device=device)
+    sign = torch.where(torch.rand(n, device=device) < 0.5, -1.0, 1.0)
+    band = sign * sample_uniform(b_prev, b, (n,), device=device)
+    center = (torch.randn(n, device=device) * aim_center_std).clamp(-b, b)
+    return torch.where(kind == 0, full, torch.where(kind == 1, band, center))
+
+
 def ball_stop_cycle(
     env: ManagerBasedRlEnv,
     env_ids: torch.Tensor | None,
@@ -777,14 +819,21 @@ def ball_stop_cycle(
     miss_stop_speed: float = 0.05,
     miss_min_time_s: float = 0.5,
     miss_max_dist: float = 6.0,
+    aim_dist: str = "gaussian",
+    aim_bound: float = 0.5,
+    aim_bound_prev: float = 0.0,
+    aim_mix: tuple[float, float, float] = (0.5, 0.3, 0.2),
+    aim_center_std: float = 0.1,
     reset_event_name: str = "reset_ball",
 ) -> None:
     """Step event: advance the ball-stopping phases (see the section comment).
 
     - Idle -> incoming at the episode's launch step: the ball is rolled from
       where it lies toward the robot base, with a lateral aim offset
-      ~ N(0, ``aim_std``), clipped to +/- ``aim_clip`` meters unless None (perpendicular to
-      the path), so that it arrives with ``arrival_speed_range`` m/s
+      (perpendicular to the path) from ``_sample_aim_offset``: ``aim_dist``
+      "gaussian" ~ N(0, ``aim_std``), clipped to +/- ``aim_clip`` meters
+      unless None, or "mixture" (uniform / newest band / center, bounded by
+      ``aim_bound``), so that it arrives with ``arrival_speed_range`` m/s
       (approximate, see ``_ball_launch_speed``). Far balls (``env.bs_far``,
       see ``reset_ball_stop``) use ``far_arrival_speed_range`` instead.
     - Lofted balls: with probability ``loft_prob`` (set by a curriculum) a
@@ -869,9 +918,10 @@ def ball_stop_cycle(
     dist = torch.norm(to_robot, dim=-1).clamp(min=1e-6)
     u = to_robot / dist.unsqueeze(-1)
     lateral = torch.stack([-u[:, 1], u[:, 0]], dim=-1)
-    offset = torch.randn(n, device=dev) * aim_std
-    if aim_clip is not None:
-        offset = offset.clamp(-aim_clip, aim_clip)
+    offset = _sample_aim_offset(
+        n, dev, aim_dist, aim_std, aim_clip, aim_bound, aim_bound_prev, aim_mix, aim_center_std
+    )
+    env.bs_aim_offset[ids] = offset
     path = to_robot + lateral * offset.unsqueeze(-1)
     path_len = torch.norm(path, dim=-1).clamp(min=1e-6)
     direction = path / path_len.unsqueeze(-1)

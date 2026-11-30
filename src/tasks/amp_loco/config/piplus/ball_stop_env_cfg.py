@@ -89,6 +89,17 @@ BALL_AIM_STD_STAGES = [0.25, 0.375, 0.5, 0.5]
 BALL_AIM_PROMOTE_RATE = 0.65
 BALL_AIM_EVAL_EPISODES = 20_000
 BALL_AIM_STD = BALL_AIM_STD_STAGES[0]
+# "Mixture" aim distribution (task PiPlus-AMP-BallStop-MixAim, see
+# _sample_aim_offset in mdp/events.py): the curriculum widens the bound b
+# (m, lateral offset at the robot) instead of a Gaussian sigma. Per ball:
+# BALL_AIM_MIX = (uniform in [-b, b], uniform in the newest band
+# b_prev <= |offset| <= b, N(0, BALL_AIM_CENTER_STD) clipped to b).
+# Promotion counts only the balls of the newest band (BALL_AIM_PROMOTE_ON_BAND).
+BALL_AIM_BOUND_STAGES = [0.3, 0.6, 0.9, 1.2]
+BALL_AIM_MIX = (0.5, 0.3, 0.2)
+BALL_AIM_CENTER_STD = 0.1
+BALL_AIM_BAND_PROMOTE_RATE = 0.5  # newest band only: harder than the overall rate
+BALL_AIM_PROMOTE_ON_BAND = True
 # Robustness, per ball (no own rewards, see reset_ball_stop in mdp/events.py):
 # - the ball is put back to a new start position (a new ball) at a random
 #   time after its launch, before any contact;
@@ -163,7 +174,9 @@ _LOW_TAIL_LOG_UNIFORM = dr.Distribution(
 )
 
 
-def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+def piplus_amp_ball_stop_env_cfg(
+  play: bool = False, aim_dist: str = "gaussian"
+) -> ManagerBasedRlEnvCfg:
   cfg = piplus_amp_flat_env_cfg(play=play)
 
   # Clip the policy action to the joint limits (see kick_env_cfg.py).
@@ -497,6 +510,11 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "contact_sensor_name": "robot_ball_contact",
       "aim_std": BALL_AIM_STD,
       "aim_clip": BALL_AIM_CLIP,
+      "aim_dist": aim_dist,
+      "aim_bound": BALL_AIM_BOUND_STAGES[0],
+      "aim_bound_prev": 0.0,
+      "aim_mix": BALL_AIM_MIX,
+      "aim_center_std": BALL_AIM_CENTER_STD,
       "arrival_speed_range": BALL_ARRIVAL_SPEED_RANGE,
       "far_arrival_speed_range": BALL_FAR_ARRIVAL_SPEED_RANGE,
       "loft_prob": 0.0,  # set by the ball_aim_std curriculum (stage 3)
@@ -532,6 +550,16 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "stage_params": BALL_STAGE_PARAMS,
     },
   )
+  if aim_dist == "mixture":
+    cfg.curriculum["ball_aim_std"].params.update({
+      "stages": BALL_AIM_BOUND_STAGES,
+      "stage_param": "aim_bound",
+      "prev_stage_param": "aim_bound_prev",
+      "promote_on_band": BALL_AIM_PROMOTE_ON_BAND,
+      "promote_rate": BALL_AIM_BAND_PROMOTE_RATE,
+    })
+  elif aim_dist != "gaussian":
+    raise ValueError(f"aim_dist must be 'gaussian' or 'mixture', got {aim_dist!r}")
 
   # --- RSI reference clips ---------------------------------------------------
   _motion_dir = os.path.abspath(
@@ -550,6 +578,10 @@ def piplus_amp_ball_stop_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     _stage = min(int(os.environ.get("PLAY_AIM_STAGE", "0")), len(BALL_AIM_STD_STAGES) - 1)
     cfg.curriculum["ball_aim_std"].params["start_stage"] = _stage
     cfg.events["ball_stop_cycle"].params["aim_std"] = BALL_AIM_STD_STAGES[_stage]
+    cfg.events["ball_stop_cycle"].params["aim_bound"] = BALL_AIM_BOUND_STAGES[_stage]
+    cfg.events["ball_stop_cycle"].params["aim_bound_prev"] = (
+      BALL_AIM_BOUND_STAGES[_stage - 1] if _stage > 0 else 0.0
+    )
     # Extra params of the stage (far / lofted balls) from the first ball on,
     # not only after the first curriculum call.
     for _st in sorted(BALL_STAGE_PARAMS):
