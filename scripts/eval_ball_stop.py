@@ -153,11 +153,30 @@ def build_env(args) -> tuple[RslRlVecEnvWrapper, dict, list[tuple[str, float]]]:
   return wrapped, runner_cfg, cells
 
 
+def _load_actor(runner, path: str) -> None:
+  """Load the actor, its std and the actor obs normalizer of a checkpoint.
+
+  The eval needs only these. Older runs have another critic input (e.g. 784
+  instead of 788) and cannot be loaded with runner.load(); their actor input
+  must match the current env.
+  """
+  ckpt = torch.load(path, map_location=runner.device, weights_only=False)
+  model = runner.alg.policy
+  own = model.state_dict()
+  actor = {k: v for k, v in ckpt["model_state_dict"].items() if k.startswith("actor.") or k == "std"}
+  for k, v in actor.items():
+    if k not in own or own[k].shape != v.shape:
+      raise RuntimeError(f"{path}: actor key {k} {tuple(v.shape)} does not fit the env {tuple(own[k].shape) if k in own else None}")
+  model.load_state_dict(actor, strict=False)
+  if runner.empirical_normalization:
+    runner.obs_normalizer.load_state_dict(ckpt["obs_norm_state_dict"])
+
+
 def evaluate(wrapped: RslRlVecEnvWrapper, runner_cfg: dict, task: str, path: str, args) -> list[dict]:
   env: ManagerBasedRlEnv = wrapped.unwrapped
   runner_cls = load_runner_cls(task) or MjlabOnPolicyRunner
   runner = runner_cls(wrapped, copy.deepcopy(runner_cfg), device=args.device)
-  runner.load(path, load_optimizer=False)
+  _load_actor(runner, path)
   policy = runner.get_inference_policy(device=args.device)
 
   torch.manual_seed(args.seed)
