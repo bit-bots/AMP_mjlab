@@ -35,7 +35,12 @@ from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 
-from src.assets.objects import BALL_GEOM_NAME, get_ball_cfg, get_ball_ghost_cfg
+from src.assets.objects import (
+  BALL_GEOM_NAME,
+  get_ball_cfg,
+  get_ball_ghost_cfg,
+  get_ball_stop_line_cfg,
+)
 from src.tasks.amp_loco import mdp as amp_mdp
 from src.tasks.amp_loco.config.piplus.env_cfgs import (
   ANCHOR_NAME,
@@ -606,6 +611,17 @@ def piplus_amp_ball_stop_env_cfg(
       params={
         "ghost_cfg": SceneEntityCfg("ball_ghost"),
         "anchor_cfg": copy.deepcopy(_anchor),
+      },
+    )
+    # Red line on the ground: a ball stopped behind it is not a success
+    # (BALL_BEHIND_TOL behind the start pose, see ball_behind_start).
+    cfg.scene.entities["ball_stop_line"] = get_ball_stop_line_cfg()
+    cfg.events["ball_stop_line"] = EventTermCfg(
+      func=amp_mdp.update_ball_stop_line,
+      mode="step",
+      params={
+        "line_cfg": SceneEntityCfg("ball_stop_line"),
+        "tol": BALL_BEHIND_TOL,
       },
     )
     # Resample startup DR on every reset (few envs in play).

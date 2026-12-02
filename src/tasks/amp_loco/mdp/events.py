@@ -1244,6 +1244,33 @@ def update_ball_obs_ghost(
     )
 
 
+
+def update_ball_stop_line(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    line_cfg: SceneEntityCfg,
+    tol: float = 0.05,
+    height: float = 0.002,
+) -> None:
+    """Step event (viewer only): put the mocap line on the "ball behind" line
+    of the current episode, ``tol`` m behind the robot's start position,
+    perpendicular to its start heading (``ball_behind_start`` in
+    mdp/rewards.py). A ball stopped behind the line is not a success."""
+    del env_ids
+    if not hasattr(env, "bs_start_xy"):
+        return
+    fwd = env.bs_start_fwd
+    n = fwd.shape[0]
+    yaw = torch.atan2(fwd[:, 1], fwd[:, 0])
+    pose = torch.zeros((n, 7), device=fwd.device)
+    pose[:, 0:2] = env.bs_start_xy - tol * fwd
+    pose[:, 2] = env.scene.env_origins[:, 2] + height
+    pose[:, 3] = torch.cos(0.5 * yaw)
+    pose[:, 6] = torch.sin(0.5 * yaw)
+    env.scene[line_cfg.name].write_mocap_pose_to_sim(
+        pose, env_ids=torch.arange(n, device=fwd.device)
+    )
+
 def randomize_gyro_bias(
     env: ManagerBasedRlEnv,
     env_ids: torch.Tensor | None,

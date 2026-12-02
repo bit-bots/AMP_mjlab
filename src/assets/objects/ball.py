@@ -85,3 +85,32 @@ def get_ball_ghost_cfg() -> EntityCfg:
   """Fixed (mocap), non-colliding ball for the viewer: marks the ball position
   that the actor observes (noise and delay included)."""
   return EntityCfg(spec_fn=_get_ball_ghost_spec)
+
+
+# Ball stop "behind" line for the viewer (see ball_behind_start in
+# mdp/rewards.py): a thin red strip on the ground, BALL_STOP_LINE_HALF_LEN m
+# to each side, moved by update_ball_stop_line (mdp/events.py).
+BALL_STOP_LINE_RGBA = (0.9, 0.1, 0.1, 0.8)  # red
+BALL_STOP_LINE_HALF_LEN = 1.5  # m
+BALL_STOP_LINE_HALF_WIDTH = 0.01  # m
+
+
+def _get_ball_stop_line_spec() -> mujoco.MjSpec:
+  spec = mujoco.MjSpec()
+  body = spec.worldbody.add_body(name="ball_stop_line")
+  # Long axis along local y: the body's x axis is the start heading.
+  body.add_geom(
+    name="ball_stop_line_geom",
+    type=mujoco.mjtGeom.mjGEOM_BOX,
+    size=[BALL_STOP_LINE_HALF_WIDTH, BALL_STOP_LINE_HALF_LEN, 0.001],
+    rgba=list(BALL_STOP_LINE_RGBA),
+    contype=0,
+    conaffinity=0,
+  )
+  return spec
+
+
+def get_ball_stop_line_cfg() -> EntityCfg:
+  """Fixed (mocap), non-colliding red line on the ground for the viewer: the
+  line behind which a stopped ball does not count as a success."""
+  return EntityCfg(spec_fn=_get_ball_stop_line_spec)

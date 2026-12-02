@@ -6,4 +6,5 @@ from .ball import (
   BALL_WEAK_RGBA as BALL_WEAK_RGBA,
   get_ball_cfg as get_ball_cfg,
   get_ball_ghost_cfg as get_ball_ghost_cfg,
+  get_ball_stop_line_cfg as get_ball_stop_line_cfg,
 )
