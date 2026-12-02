@@ -98,6 +98,11 @@ BALL_AIM_STD = BALL_AIM_STD_STAGES[0]
 BALL_AIM_BOUND_STAGES = [0.3, 0.6, 0.9, 1.2]
 BALL_AIM_MIX = (0.5, 0.3, 0.2)
 BALL_AIM_CENTER_STD = 0.1
+# Play only, PLAY_AIM_OUTLIERS=1: more balls far from the center, for
+# watching a policy. Both tasks then sample the mixture at the bound of
+# PLAY_AIM_STAGE (BALL_AIM_BOUND_STAGES), with these weights (full, newest
+# band, center): most balls in the band of that stage.
+BALL_AIM_PLAY_OUTLIER_MIX = (0.25, 0.65, 0.1)
 BALL_AIM_BAND_PROMOTE_RATE = 0.5  # newest band only: harder than the overall rate
 BALL_AIM_PROMOTE_ON_BAND = True
 # Robustness, per ball (no own rewards, see reset_ball_stop in mdp/events.py):
@@ -575,6 +580,18 @@ def piplus_amp_ball_stop_env_cfg(
     cfg.events["ball_stop_cycle"].params["aim_bound_prev"] = (
       BALL_AIM_BOUND_STAGES[_stage - 1] if _stage > 0 else 0.0
     )
+    # PLAY_AIM_OUTLIERS=1: mixture with most balls in the newest band of the
+    # stage (see BALL_AIM_PLAY_OUTLIER_MIX), also for the Gaussian task. The
+    # curriculum would write the stage's bound back into the params, so it
+    # gets the bound stages and the outlier mix stays.
+    if os.environ.get("PLAY_AIM_OUTLIERS", "0") not in ("", "0"):
+      cfg.events["ball_stop_cycle"].params["aim_dist"] = "mixture"
+      cfg.events["ball_stop_cycle"].params["aim_mix"] = BALL_AIM_PLAY_OUTLIER_MIX
+      cfg.curriculum["ball_aim_std"].params.update({
+        "stages": BALL_AIM_BOUND_STAGES,
+        "stage_param": "aim_bound",
+        "prev_stage_param": "aim_bound_prev",
+      })
     # Extra params of the stage (far / lofted balls) from the first ball on,
     # not only after the first curriculum call.
     for _st in sorted(BALL_STAGE_PARAMS):
