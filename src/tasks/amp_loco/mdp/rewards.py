@@ -1265,6 +1265,58 @@ def ball_stop_contact(env: ManagerBasedRlEnv) -> torch.Tensor:
   return flag.float()
 
 
+def ball_stop_contact_medial(
+  env: ManagerBasedRlEnv,
+  ball_cfg: SceneEntityCfg,
+  contact_sensor_name: str,
+  foot_sensor_names: tuple[str, str],
+  robot_cfg: SceneEntityCfg = SceneEntityCfg(
+    "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
+  ),
+) -> torch.Tensor:
+  """One-shot at the first robot-ball contact: how well the INSIDE of a
+  foot met the ball, in [0, 1].
+
+  For each foot that touches the ball in that step (``foot_sensor_names``,
+  any substep), ``clamp(foot_medial_alignment, 0, 1)``: 1 when the inside of
+  the foot faces the ball, 0 for toe/heel or outside. Either foot counts;
+  with both, the better one. 0 when the first contact is not with a foot.
+
+  The rewards run before the ``ball_stop_cycle`` event in a step, so the
+  first contact is the step in which ``contact_sensor_name`` touches while
+  the phase is still "incoming" (``bs_new_contact`` is only set afterwards,
+  when the foot sensors may already show the next step).
+  ``robot_cfg``: the two foot bodies; medial sign -1 for "l_*", +1 otherwise.
+  """
+  if not hasattr(env, "bs_phase"):
+    return torch.zeros(env.num_envs, device=env.device)
+  first = contact_sensor_touched(env.scene[contact_sensor_name]) & _bs_phase_is(
+    env, _BS_INCOMING
+  )
+  if not first.any():
+    return torch.zeros(env.num_envs, device=env.device)
+  robot: Entity = env.scene[robot_cfg.name]
+  ball_xy = env.scene[ball_cfg.name].data.root_link_pos_w[:, :2]
+  touched = {
+    name: contact_sensor_touched(env.scene[name]) for name in foot_sensor_names
+  }
+  out = torch.zeros(env.num_envs, device=env.device)
+  for i in robot_cfg.body_ids:
+    # body_ids come in model order: match foot body and sensor by the "l_" /
+    # "r_" prefix of the body name.
+    body = robot.body_names[i]
+    side = "l_" if body.startswith("l_") else "r_"
+    sensor = next(n for n in foot_sensor_names if n.startswith(side))
+    sign = -1.0 if side == "l_" else 1.0
+    align = foot_medial_alignment(
+      robot.data.body_link_pos_w[:, i, :2],
+      robot.data.body_link_quat_w[:, i],
+      ball_xy,
+      sign,
+    ).clamp(0.0, 1.0)
+    out = torch.maximum(out, align * touched[sensor].float())
+  return out * first.float()
+
 def ball_behind_start(
   env: ManagerBasedRlEnv, ball: Entity, env_ids=slice(None), tol: float = 0.05
 ) -> torch.Tensor:
@@ -1340,13 +1392,27 @@ def ball_stop_post_contact_ball_speed(
   ball_cfg: SceneEntityCfg,
   behind_scale: float = 2.0,
   behind_tol: float = 0.05,
+  lat_scale: float = 1.0,
+  robot_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """After contact: ball speed |v_xy| (m/s), times ``behind_scale`` while
-  the ball is behind the robot's start position (``ball_behind_start``), so
-  a ball that got through or past costs more than one in front.
-  Use with a negative weight."""
+  """After contact: ball speed (m/s), times ``behind_scale`` while the ball
+  is behind the robot's start position (``ball_behind_start``), so a ball
+  that got through or past costs more than one in front.
+
+  The speed is ``sqrt(v_fwd^2 + (lat_scale * v_lat)^2)``, split along the
+  robot's current heading: with ``lat_scale`` > 1 a ball rolling sideways
+  costs more than one rolling forward or back at the same speed
+  (``lat_scale`` = 1: plain |v_xy|). Use with a negative weight."""
   ball: Entity = env.scene[ball_cfg.name]
-  speed = torch.norm(ball.data.root_link_lin_vel_w[:, :2], dim=-1)
+  vel = ball.data.root_link_lin_vel_w[:, :2]
+  if lat_scale == 1.0:
+    speed = torch.norm(vel, dim=-1)
+  else:
+    yaw = env.scene[robot_cfg.name].data.heading_w
+    cos, sin = torch.cos(yaw), torch.sin(yaw)
+    v_fwd = vel[:, 0] * cos + vel[:, 1] * sin
+    v_lat = -vel[:, 0] * sin + vel[:, 1] * cos
+    speed = torch.sqrt(v_fwd.square() + (lat_scale * v_lat).square())
   if not hasattr(env, "bs_start_xy"):
     return torch.zeros_like(speed)
   behind = ball_behind_start(env, ball, tol=behind_tol)

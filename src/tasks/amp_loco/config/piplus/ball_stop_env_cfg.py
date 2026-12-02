@@ -94,7 +94,8 @@ BALL_AIM_STD_STAGES = [0.25, 0.375, 0.5, 0.5]
 BALL_AIM_PROMOTE_RATE = 0.65
 BALL_AIM_EVAL_EPISODES = 20_000
 BALL_AIM_STD = BALL_AIM_STD_STAGES[0]
-# "Mixture" aim distribution (task PiPlus-AMP-BallStop-MixAim, see
+# "Mixture" aim distribution (default since it clearly beat the Gaussian in
+# eval_ball_stop.py; tasks PiPlus-AMP-BallStop and -MixAim, see
 # _sample_aim_offset in mdp/events.py): the curriculum widens the bound b
 # (m, lateral offset at the robot) instead of a Gaussian sigma. Per ball:
 # BALL_AIM_MIX = (uniform in [-b, b], uniform in the newest band
@@ -126,6 +127,9 @@ BALL_DISTRACTOR_HALF_FOV_DEG = 45.0
 # more than this many meters behind the line through the robot's start
 # position, perpendicular to its start heading.
 BALL_BEHIND_TOL = 0.05
+# Post-contact ball speed penalty: sideways speed (across the robot's
+# heading) counts this many times, forward/back speed once.
+BALL_LAT_SPEED_SCALE = 3.0
 # Stage 3, sampled per ball (the other balls stay as in stage 2):
 # - BALL_FAR_PROB of the balls spawn BALL_FAR_DIST_RANGE m away and arrive
 #   with BALL_FAR_ARRIVAL_SPEED_RANGE m/s (faster than normal).
@@ -188,7 +192,7 @@ _LOW_TAIL_LOG_UNIFORM = dr.Distribution(
 
 
 def piplus_amp_ball_stop_env_cfg(
-  play: bool = False, aim_dist: str = "gaussian"
+  play: bool = False, aim_dist: str = "mixture"
 ) -> ManagerBasedRlEnvCfg:
   cfg = piplus_amp_flat_env_cfg(play=play)
 
@@ -389,11 +393,13 @@ def piplus_amp_ball_stop_env_cfg(
   # (lateral_only=True). Normalized to [0, 1] (1 at max_speed, or on the path
   # within start_line_tol of the start line). lateral_only=False: original
   # version, toward the closest point on the path in any direction.
+  # max_speed 0.75 m/s (was 0.5, weight 2): far-off balls pay for running
+  # faster; weight 3 keeps 2 per second at 0.5 m/s as before.
   cfg.rewards["bs_intercept"] = RewardTermCfg(
     func=amp_mdp.ball_stop_intercept,
-    weight=2.0,
+    weight=3.0,
     params={
-      "max_speed": 0.5,
+      "max_speed": 0.75,
       "on_line_tol": 0.05,
       "start_line_tol": 0.15,
       "lateral_only": True,
@@ -404,9 +410,26 @@ def piplus_amp_ball_stop_env_cfg(
     func=amp_mdp.ball_stop_contact,
     weight=250.0,
   )
-  # After contact: ball still rolling (|v_xy|, m/s). -2 per m/s and second.
-  # No extra factor behind the robot any more (behind_scale 1, was a binary
-  # x2): "behind" is handled by bs_behind_shaping below.
+  # First contact with the INSIDE of a foot (either foot): one-shot, up to
+  # 100 * 0.02 = 2 on top of bs_contact, times clamp(cos(foot medial axis,
+  # foot->ball), 0, 1); 0 for toe/heel/outside or a non-foot contact.
+  cfg.rewards["bs_contact_medial"] = RewardTermCfg(
+    func=amp_mdp.ball_stop_contact_medial,
+    weight=100.0,
+    params={
+      "ball_cfg": copy.deepcopy(_ball),
+      "contact_sensor_name": "robot_ball_contact",
+      "foot_sensor_names": ("l_foot_ball_contact", "r_foot_ball_contact"),
+      "robot_cfg": SceneEntityCfg(
+        "robot", body_names=(LEFT_FOOT_SUBTREE, RIGHT_FOOT_SUBTREE)
+      ),
+    },
+  )
+  # After contact: ball still rolling (m/s). -2 per m/s and second.
+  # Sideways (across the robot's current heading) counts BALL_LAT_SPEED_SCALE
+  # times: a ball that keeps rolling should rather roll forward than to the
+  # side. No extra factor behind the robot any more (behind_scale 1, was a
+  # binary x2): "behind" is handled by bs_behind_shaping below.
   cfg.rewards["bs_post_contact_ball_speed"] = RewardTermCfg(
     func=amp_mdp.ball_stop_post_contact_ball_speed,
     weight=-2.0,
@@ -414,6 +437,7 @@ def piplus_amp_ball_stop_env_cfg(
       "ball_cfg": copy.deepcopy(_ball),
       "behind_scale": 1.0,
       "behind_tol": BALL_BEHIND_TOL,
+      "lat_scale": BALL_LAT_SPEED_SCALE,
     },
   )
   # Ball behind the start line: potential-based shaping, Phi = -f(d),
@@ -454,22 +478,6 @@ def piplus_amp_ball_stop_env_cfg(
       "gate_zero_dist": 0.50,
       "robot_cfg": SceneEntityCfg(
         "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
-      ),
-    },
-  )
-  # Inside of the foot toward the ball (as foot_ball_alignment_* in the kick
-  # env, weight -0.5 there): 1 - cos(medial axis, foot->ball) of the foot
-  # nearest to the ball, while it is within 0.3 m (kick: 0.9 m; smaller here
-  # so it does not fight the feet-closed stance while the ball is still far),
-  # incoming + contact phases. <= 1 per second when facing the ball frontally.
-  cfg.rewards["bs_foot_medial_alignment"] = RewardTermCfg(
-    func=amp_mdp.ball_stop_foot_medial_alignment,
-    weight=-0.5,
-    params={
-      "ball_cfg": copy.deepcopy(_ball),
-      "close_dist": 0.3,
-      "robot_cfg": SceneEntityCfg(
-        "robot", body_names=(LEFT_FOOT_SUBTREE, RIGHT_FOOT_SUBTREE)
       ),
     },
   )
