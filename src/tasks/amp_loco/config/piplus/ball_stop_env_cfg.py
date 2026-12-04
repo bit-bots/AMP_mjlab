@@ -130,6 +130,9 @@ BALL_BEHIND_TOL = 0.05
 # Post-contact ball speed penalty: sideways speed (across the robot's
 # heading) counts this many times, forward/back speed once.
 BALL_LAT_SPEED_SCALE = 3.0
+# Where the stopped ball should lie: this far (m) in front of the robot base,
+# along its heading (bs_end_distance).
+BALL_END_FWD_RANGE = (0.15, 0.30)
 # Stage 3, sampled per ball (the other balls stay as in stage 2):
 # - BALL_FAR_PROB of the balls spawn BALL_FAR_DIST_RANGE m away and arrive
 #   with BALL_FAR_ARRIVAL_SPEED_RANGE m/s (faster than normal).
@@ -447,6 +450,10 @@ def piplus_amp_ball_stop_env_cfg(
   # times: a ball that keeps rolling should rather roll forward than to the
   # side. No extra factor behind the robot any more (behind_scale 1, was a
   # binary x2): "behind" is handled by bs_behind_shaping below.
+  # follow_fwd: the forward part is relative to the robot right after the
+  # contact (it may walk after a ball rolling ahead) and absolute again at the
+  # end of the hold time: v_fwd_ball - (1 - s) * v_fwd_robot, s = hold
+  # progress. Sideways stays absolute.
   cfg.rewards["bs_post_contact_ball_speed"] = RewardTermCfg(
     func=amp_mdp.ball_stop_post_contact_ball_speed,
     weight=-2.0,
@@ -455,6 +462,21 @@ def piplus_amp_ball_stop_env_cfg(
       "behind_scale": 1.0,
       "behind_tol": BALL_BEHIND_TOL,
       "lat_scale": BALL_LAT_SPEED_SCALE,
+      "follow_fwd": True,
+    },
+  )
+  # After contact: ball BALL_END_FWD_RANGE in front of the robot (along its
+  # heading), most at the end of the hold time (times the hold progress s).
+  # Closer than the range is still fine (std 15 cm), farther costs more
+  # (std 10 cm). Up to 4 per second at the end, ~3 over a 1.5 s hold.
+  cfg.rewards["bs_end_distance"] = RewardTermCfg(
+    func=amp_mdp.ball_stop_end_distance,
+    weight=4.0,
+    params={
+      "ball_cfg": copy.deepcopy(_ball),
+      "fwd_range": BALL_END_FWD_RANGE,
+      "std_below": 0.15,
+      "std_above": 0.10,
     },
   )
   # Ball behind the start line: potential-based shaping, Phi = -f(d),

@@ -1450,6 +1450,7 @@ def ball_stop_post_contact_ball_speed(
   behind_tol: float = 0.05,
   lat_scale: float = 1.0,
   robot_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+  follow_fwd: bool = False,
 ) -> torch.Tensor:
   """After contact: ball speed (m/s), times ``behind_scale`` while the ball
   is behind the robot's start position (``ball_behind_start``), so a ball
@@ -1458,22 +1459,69 @@ def ball_stop_post_contact_ball_speed(
   The speed is ``sqrt(v_fwd^2 + (lat_scale * v_lat)^2)``, split along the
   robot's current heading: with ``lat_scale`` > 1 a ball rolling sideways
   costs more than one rolling forward or back at the same speed
-  (``lat_scale`` = 1: plain |v_xy|). Use with a negative weight."""
+  (``lat_scale`` = 1: plain |v_xy|).
+
+  ``follow_fwd``: the forward part is taken relative to the robot, fading
+  back to absolute over the hold time:
+  ``v_fwd_ball - (1 - s) * v_fwd_robot`` with s = time since the first
+  contact / hold time in [0, 1]. Right after the contact the robot may walk
+  after a ball rolling ahead; at the end the ball must lie still. The
+  sideways part stays absolute. Use with a negative weight."""
   ball: Entity = env.scene[ball_cfg.name]
   vel = ball.data.root_link_lin_vel_w[:, :2]
-  if lat_scale == 1.0:
+  if lat_scale == 1.0 and not follow_fwd:
     speed = torch.norm(vel, dim=-1)
   else:
-    yaw = env.scene[robot_cfg.name].data.heading_w
+    robot: Entity = env.scene[robot_cfg.name]
+    yaw = robot.data.heading_w
     cos, sin = torch.cos(yaw), torch.sin(yaw)
     v_fwd = vel[:, 0] * cos + vel[:, 1] * sin
     v_lat = -vel[:, 0] * sin + vel[:, 1] * cos
+    if follow_fwd and hasattr(env, "bs_hold_steps"):
+      rv = robot.data.root_link_lin_vel_w[:, :2]
+      robot_fwd = rv[:, 0] * cos + rv[:, 1] * sin
+      v_fwd = v_fwd - (1.0 - _bs_hold_progress(env)) * robot_fwd
     speed = torch.sqrt(v_fwd.square() + (lat_scale * v_lat).square())
   if not hasattr(env, "bs_start_xy"):
     return torch.zeros_like(speed)
   behind = ball_behind_start(env, ball, tol=behind_tol)
   scale = torch.where(behind, torch.full_like(speed, behind_scale), torch.ones_like(speed))
   return speed * scale * _bs_phase_is(env, _BS_CONTACT).float()
+
+
+def _bs_hold_progress(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Time since the first contact / hold time, in [0, 1] (0 before it)."""
+  s = env.bs_phase_steps.float() / env.bs_hold_steps.clamp(min=1).float()
+  return s.clamp(0.0, 1.0) * _bs_phase_is(env, _BS_CONTACT).float()
+
+
+def ball_stop_end_distance(
+  env: ManagerBasedRlEnv,
+  ball_cfg: SceneEntityCfg,
+  fwd_range: tuple[float, float] = (0.15, 0.30),
+  std_below: float = 0.15,
+  std_above: float = 0.10,
+  robot_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """After contact: the ball lies ``fwd_range`` (m) in front of the robot
+  base (along its heading). 1 inside the range, a Gaussian outside it:
+  ``exp(-(e / std)^2)`` with e the distance to the range, ``std_below``
+  closer than the range (still fine), ``std_above`` farther (less). A ball
+  behind the base (fwd < 0) gets little. Times the hold progress s (time
+  since the first contact / hold time): weak right after the contact, full
+  at the end of the hold time."""
+  robot: Entity = env.scene[robot_cfg.name]
+  ball: Entity = env.scene[ball_cfg.name]
+  yaw = robot.data.heading_w
+  d = ball.data.root_link_pos_w[:, :2] - robot.data.root_link_pos_w[:, :2]
+  fwd = d[:, 0] * torch.cos(yaw) + d[:, 1] * torch.sin(yaw)
+  lo, hi = fwd_range
+  below = (lo - fwd).clamp(min=0.0) / std_below
+  above = (fwd - hi).clamp(min=0.0) / std_above
+  r = torch.exp(-(below.square() + above.square()))
+  if not hasattr(env, "bs_hold_steps"):
+    return torch.zeros_like(r)
+  return r * _bs_hold_progress(env)
 
 
 def ball_stop_post_contact_robot_motion(
