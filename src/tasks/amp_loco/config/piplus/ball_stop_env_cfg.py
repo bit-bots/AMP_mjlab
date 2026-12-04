@@ -393,13 +393,13 @@ def piplus_amp_ball_stop_env_cfg(
   # (lateral_only=True). Normalized to [0, 1] (1 at max_speed, or on the path
   # within start_line_tol of the start line). lateral_only=False: original
   # version, toward the closest point on the path in any direction.
-  # max_speed 0.75 m/s (was 0.5, weight 2): far-off balls pay for running
-  # faster; weight 3 keeps 2 per second at 0.5 m/s as before.
+  # max_speed 0.7 m/s (was 0.5 with weight 2, then 0.75): far-off balls pay
+  # for running faster; weight 3 keeps 2 per second at 0.5 m/s as before.
   cfg.rewards["bs_intercept"] = RewardTermCfg(
     func=amp_mdp.ball_stop_intercept,
     weight=3.0,
     params={
-      "max_speed": 0.75,
+      "max_speed": 0.7,
       "on_line_tol": 0.05,
       "start_line_tol": 0.15,
       "lateral_only": True,
@@ -423,6 +423,23 @@ def piplus_amp_ball_stop_env_cfg(
       "robot_cfg": SceneEntityCfg(
         "robot", body_names=(LEFT_FOOT_SUBTREE, RIGHT_FOOT_SUBTREE)
       ),
+    },
+  )
+  # The other foot touches the ball too (after the first contact, or both
+  # in the same step): one-shot, half of bs_contact + bs_contact_medial,
+  # 125 * 0.02 * (1 + 0.4 * medial alignment of that foot) = 2.5 .. 3.5.
+  cfg.rewards["bs_second_foot_contact"] = RewardTermCfg(
+    func=amp_mdp.ball_stop_second_foot_contact,
+    weight=cfg.rewards["bs_contact"].weight / 2,
+    params={
+      "ball_cfg": copy.deepcopy(_ball),
+      "contact_sensor_name": "robot_ball_contact",
+      "foot_sensor_names": ("l_foot_ball_contact", "r_foot_ball_contact"),
+      "robot_cfg": SceneEntityCfg(
+        "robot", body_names=(LEFT_FOOT_SUBTREE, RIGHT_FOOT_SUBTREE)
+      ),
+      "medial_ratio": cfg.rewards["bs_contact_medial"].weight
+      / cfg.rewards["bs_contact"].weight,
     },
   )
   # After contact: ball still rolling (m/s). -2 per m/s and second.

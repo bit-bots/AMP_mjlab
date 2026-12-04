@@ -1295,27 +1295,83 @@ def ball_stop_contact_medial(
   )
   if not first.any():
     return torch.zeros(env.num_envs, device=env.device)
+  out = torch.zeros(env.num_envs, device=env.device)
+  for align, touched in _feet_medial_touch(
+    env, ball_cfg, foot_sensor_names, robot_cfg
+  ).values():
+    out = torch.maximum(out, align * touched.float())
+  return out * first.float()
+
+
+def _feet_medial_touch(
+  env: ManagerBasedRlEnv,
+  ball_cfg: SceneEntityCfg,
+  foot_sensor_names: tuple[str, str],
+  robot_cfg: SceneEntityCfg,
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+  """Per foot ("l_" / "r_"): (clamp(foot_medial_alignment, 0, 1), touched
+  the ball in this step). ``robot_cfg``: the two foot bodies, matched to the
+  sensors by the "l_" / "r_" prefix (medial sign -1 left, +1 right)."""
   robot: Entity = env.scene[robot_cfg.name]
   ball_xy = env.scene[ball_cfg.name].data.root_link_pos_w[:, :2]
-  touched = {
-    name: contact_sensor_touched(env.scene[name]) for name in foot_sensor_names
-  }
-  out = torch.zeros(env.num_envs, device=env.device)
+  out = {}
   for i in robot_cfg.body_ids:
-    # body_ids come in model order: match foot body and sensor by the "l_" /
-    # "r_" prefix of the body name.
-    body = robot.body_names[i]
-    side = "l_" if body.startswith("l_") else "r_"
+    side = "l_" if robot.body_names[i].startswith("l_") else "r_"
     sensor = next(n for n in foot_sensor_names if n.startswith(side))
-    sign = -1.0 if side == "l_" else 1.0
     align = foot_medial_alignment(
       robot.data.body_link_pos_w[:, i, :2],
       robot.data.body_link_quat_w[:, i],
       ball_xy,
-      sign,
+      -1.0 if side == "l_" else 1.0,
     ).clamp(0.0, 1.0)
-    out = torch.maximum(out, align * touched[sensor].float())
-  return out * first.float()
+    out[side] = (align, contact_sensor_touched(env.scene[sensor]))
+  return out
+
+
+def ball_stop_second_foot_contact(
+  env: ManagerBasedRlEnv,
+  ball_cfg: SceneEntityCfg,
+  contact_sensor_name: str,
+  foot_sensor_names: tuple[str, str],
+  robot_cfg: SceneEntityCfg = SceneEntityCfg(
+    "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
+  ),
+  medial_ratio: float = 0.4,
+) -> torch.Tensor:
+  """One-shot per ball: the second foot touches the ball too.
+
+  From the first robot-ball contact on (same step detection as
+  ``ball_stop_contact_medial``) until the ball cycle ends, the feet that
+  touched the ball are tracked. In the step in which BOTH feet have touched
+  (one after the other, or both in the same step), returns
+  ``1 + medial_ratio * align``, with ``align`` the inside-of-foot alignment
+  (clamp(foot_medial_alignment, 0, 1)) of the foot that completed the pair
+  (the better one if both are new). With medial_ratio = w_medial / w_contact
+  and weight w_contact / 2 this is half of bs_contact + bs_contact_medial.
+  State: ``env.bs_feet_touched`` [N, 2] bool, ``env.bs_second_foot_done`` [N].
+  """
+  n, dev = env.num_envs, env.device
+  if not hasattr(env, "bs_phase"):
+    return torch.zeros(n, device=dev)
+  if not hasattr(env, "bs_feet_touched"):
+    env.bs_feet_touched = torch.zeros(n, 2, dtype=torch.bool, device=dev)
+    env.bs_second_foot_done = torch.zeros(n, dtype=torch.bool, device=dev)
+  first = contact_sensor_touched(env.scene[contact_sensor_name]) & _bs_phase_is(
+    env, _BS_INCOMING
+  )
+  active = first | _bs_phase_is(env, _BS_CONTACT)
+  # New ball or no contact yet: start over.
+  env.bs_feet_touched[~active] = False
+  env.bs_second_foot_done[~active] = False
+  feet = _feet_medial_touch(env, ball_cfg, foot_sensor_names, robot_cfg)
+  align = torch.stack([feet["l_"][0], feet["r_"][0]], dim=-1)
+  touched = torch.stack([feet["l_"][1], feet["r_"][1]], dim=-1) & active[:, None]
+  new = touched & ~env.bs_feet_touched
+  env.bs_feet_touched |= touched
+  done = env.bs_feet_touched.all(dim=-1) & ~env.bs_second_foot_done & active
+  env.bs_second_foot_done |= done
+  best_new = (align * new.float()).max(dim=-1).values
+  return done.float() * (1.0 + medial_ratio * best_new)
 
 def ball_behind_start(
   env: ManagerBasedRlEnv, ball: Entity, env_ids=slice(None), tol: float = 0.05
