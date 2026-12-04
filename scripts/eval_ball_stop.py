@@ -21,6 +21,17 @@ pushes, ball respawns and distractor balls are off unless asked for.
 An episode is "good" when the ball was stopped (contact + hold time) and is
 not behind the robot's start line, the same measure as the curriculum.
 
+Where the ball ends up (robot frame at the episode end: x along the robot's
+heading, y to its left, from the base): end_ball_fwd / end_ball_lat (m).
+"centered" = good and |end_ball_lat| <= --center-tol (default 0.2 m): the
+ball lies still in front of the robot, not off to a side.
+
+How well the post-contact ball speed reward is met, averaged over the steps
+after the first contact (the value of bs_post_contact_ball_speed before its
+weight, i.e. sqrt(v_fwd^2 + (lat_scale * v_lat)^2), doubled while the ball
+is behind the start line): pc_cost (m/s, lower is better), and its parts
+pc_lat_speed = mean |v_lat|, pc_fwd_speed = mean |v_fwd| (m/s, robot frame).
+
 Output (--out): episodes.csv (one row per ball), summary.json, and
 success_vs_offset.png (good rate over the offset per ball type, one line per
 policy, with 95 % Wilson intervals).
@@ -50,7 +61,7 @@ from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
 from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 
 import src.tasks  # noqa: F401  (registers the tasks)
-from src.tasks.amp_loco.config.piplus.ball_stop_env_cfg import BALL_BEHIND_TOL, BALL_NAME
+from src.tasks.amp_loco.config.piplus.ball_stop_env_cfg import BALL_BEHIND_TOL, BALL_END_FWD_RANGE, BALL_NAME
 from src.tasks.amp_loco.mdp.rewards import ball_behind_depth
 
 BALL_TYPES = ("normal", "far", "loft")
@@ -63,9 +74,13 @@ def _recorder(env: ManagerBasedRlEnv, env_ids, **_) -> dict[str, torch.Tensor]:
   ``env.eval_recording`` is False (e.g. during env.reset())."""
   rec = getattr(env, "eval_recording", False)
   if not rec or isinstance(env_ids, slice) or env_ids.numel() == 0 or not hasattr(env, "bs_success"):
+    if hasattr(env, "eval_pc") and not isinstance(env_ids, slice):
+      env.eval_pc[env_ids] = 0.0
     return {}
   ids = env_ids
   need = env.eval_counts[ids] < env.eval_episodes_per_env
+  pc_all = env.eval_pc[ids].clone()  # [n, 4]: steps, sum cost, sum |v_lat|, sum |v_fwd|
+  env.eval_pc[ids] = 0.0
   ids = ids[need]
   if ids.numel() == 0:
     return {}
@@ -77,6 +92,11 @@ def _recorder(env: ManagerBasedRlEnv, env_ids, **_) -> dict[str, torch.Tensor]:
   depth = ball_behind_depth(env, env.scene[BALL_NAME], ids)
   behind = depth > BALL_BEHIND_TOL
   ball_speed = torch.norm(env.scene[BALL_NAME].data.root_link_lin_vel_w[ids, :2], dim=-1)
+  fwd, lat, _, _ = _ball_in_robot_frame(env)
+  pc = pc_all[need]
+  steps = pc[:, 0].clamp(min=1.0)
+  has_pc = pc[:, 0] > 0
+  nan = torch.full_like(steps, float("nan"))
   env.eval_rows.append({
     "env": ids.cpu(),
     "success": success.cpu(),
@@ -89,11 +109,51 @@ def _recorder(env: ManagerBasedRlEnv, env_ids, **_) -> dict[str, torch.Tensor]:
     "launched": (env.bs_phase[ids] != _BS_IDLE).cpu(),
     "behind_depth": depth.cpu(),
     "end_ball_speed": ball_speed.cpu(),
+    "end_ball_fwd": fwd[ids].cpu(),
+    "end_ball_lat": lat[ids].cpu(),
+    "centered": (success & ~behind & (lat[ids].abs() <= env.eval_center_tol)).cpu(),
+    "pc_cost": torch.where(has_pc, pc[:, 1] / steps, nan).cpu(),
+    "pc_lat_speed": torch.where(has_pc, pc[:, 2] / steps, nan).cpu(),
+    "pc_fwd_speed": torch.where(has_pc, pc[:, 3] / steps, nan).cpu(),
     "length_s": (env.episode_length_buf[ids] * env.step_dt).cpu(),
     "bearing_deg": env.bs_spawn_bearing_deg[ids].cpu(),
   })
   env.eval_counts[ids] += 1
   return {}
+
+
+def _ball_in_robot_frame(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, ...]:
+  """Ball position and velocity in the robot's heading frame (all envs):
+  fwd, lat (m, from the base; lat > 0 = left), v_fwd, v_lat (m/s)."""
+  robot = env.scene["robot"]
+  ball = env.scene[BALL_NAME]
+  yaw = robot.data.heading_w
+  cos, sin = torch.cos(yaw), torch.sin(yaw)
+  d = ball.data.root_link_pos_w[:, :2] - robot.data.root_link_pos_w[:, :2]
+  v = ball.data.root_link_lin_vel_w[:, :2]
+  fwd = d[:, 0] * cos + d[:, 1] * sin
+  lat = -d[:, 0] * sin + d[:, 1] * cos
+  v_fwd = v[:, 0] * cos + v[:, 1] * sin
+  v_lat = -v[:, 0] * sin + v[:, 1] * cos
+  return fwd, lat, v_fwd, v_lat
+
+
+def _track_post_contact(func):
+  """Wraps the bs_post_contact_ball_speed reward: per step after the first
+  contact, adds its raw value and |v_lat|, |v_fwd| to ``env.eval_pc``. The
+  rewards run before the resets of a step, so the last step counts too."""
+
+  def wrapped(env, **kw):
+    value = func(env, **kw)
+    if getattr(env, "eval_recording", False) and hasattr(env, "bs_phase"):
+      on = (env.bs_phase == _BS_CONTACT).float()
+      _, _, v_fwd, v_lat = _ball_in_robot_frame(env)
+      env.eval_pc += on[:, None] * torch.stack(
+        [torch.ones_like(value), value, v_lat.abs(), v_fwd.abs()], dim=-1
+      )
+    return value
+
+  return wrapped
 
 
 def _wilson(k: np.ndarray, n: np.ndarray, z: float = 1.96) -> tuple[np.ndarray, np.ndarray]:
@@ -133,7 +193,14 @@ def build_env(args) -> tuple[RslRlVecEnvWrapper, dict, list[tuple[str, float]]]:
     if ev.mode == "startup" and name != "init_motion_loader":
       ev.mode = "reset"
 
+  if "bs_post_contact_ball_speed" not in cfg.rewards:
+    raise KeyError("the eval needs the bs_post_contact_ball_speed reward of the task")
+  term = cfg.rewards["bs_post_contact_ball_speed"]
+  term.func = _track_post_contact(term.func)
+
   env = ManagerBasedRlEnv(cfg=cfg, device=args.device)
+  env.eval_pc = torch.zeros(num_envs, 4, device=env.device)
+  env.eval_center_tol = args.center_tol
   # Step-count curricula (bearing, pushes, ...) at their final stage.
   env.common_step_counter = 10**9
   dev = env.device
@@ -184,6 +251,7 @@ def evaluate(wrapped: RslRlVecEnvWrapper, runner_cfg: dict, task: str, path: str
   env.eval_recording = False
   env.eval_rows = []
   env.eval_counts = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+  env.eval_pc.zero_()
   obs, _ = wrapped.reset()
   env.eval_recording = True
   t0 = time.time()
@@ -219,13 +287,31 @@ def to_table(rows: list[dict], cell_of_env: torch.Tensor, cells, label: str) -> 
 
 
 def summarize(table: list[dict], labels: list[str]) -> dict:
-  metrics = ("good", "success", "not_behind", "missed", "fell", "timeout")
+  metrics = ("good", "centered", "success", "not_behind", "missed", "fell", "timeout")
   summary: dict = {}
   for lab in labels:
     rows = [r for r in table if r["policy"] == lab]
     s: dict = {"n": len(rows)}
     for m in metrics:
       s[m] = float(np.mean([r[m] for r in rows])) if rows else float("nan")
+    # Ball placement / post-contact reward: over the stopped balls
+    # (success), so a missed ball does not count as "lying still".
+    sr = [r for r in rows if r["success"]]
+    pr = [r for r in rows if not math.isnan(r["pc_cost"])]
+    s["stopped"] = {
+      "n": len(sr),
+      "centered_of_stopped": float(np.mean([r["centered"] for r in sr])) if sr else float("nan"),
+      "abs_end_lat_mean": float(np.mean([abs(r["end_ball_lat"]) for r in sr])) if sr else float("nan"),
+      "abs_end_lat_median": float(np.median([abs(r["end_ball_lat"]) for r in sr])) if sr else float("nan"),
+      "end_fwd_mean": float(np.mean([r["end_ball_fwd"] for r in sr])) if sr else float("nan"),
+      "in_fwd_range": float(np.mean([BALL_END_FWD_RANGE[0] <= r["end_ball_fwd"] <= BALL_END_FWD_RANGE[1] for r in sr])) if sr else float("nan"),
+      "end_speed_mean": float(np.mean([r["end_ball_speed"] for r in sr])) if sr else float("nan"),
+    }
+    s["post_contact"] = {
+      "n": len(pr),
+      **{k: float(np.mean([r[k] for r in pr])) if pr else float("nan")
+         for k in ("pc_cost", "pc_lat_speed", "pc_fwd_speed")},
+    }
     s["per_type"] = {}
     for t in BALL_TYPES:
       tr = [r for r in rows if r["type"] == t]
@@ -291,6 +377,7 @@ def main() -> None:
   p.add_argument("--max-steps", type=int, default=3000)
   p.add_argument("--robustness", action="store_true", help="keep ball respawns and distractor balls")
   p.add_argument("--pushes", action="store_true", help="keep random pushes")
+  p.add_argument("--center-tol", type=float, default=0.2, help="'centered': |lateral ball offset| at the end <= this (m)")
   p.add_argument("--seed", type=int, default=0)
   p.add_argument("--device", default="cuda:0")
   p.add_argument("--out", default=None, help="output dir (default logs/eval_ball_stop/<time>)")
@@ -336,6 +423,12 @@ def main() -> None:
     s = summary[lab]
     print(f"{lab:<16}{s['n']:>6}{s['good']:>8.3f}{s['success']:>9.3f}{s['not_behind']:>8.3f}"
           f"{s['missed']:>8.3f}{s['fell']:>7.3f}{s['timeout']:>7.3f}")
+    st, pc = s["stopped"], s["post_contact"]
+    print(f"  centered {s['centered']:.3f} (of stopped {st['centered_of_stopped']:.3f}, "
+          f"|lat| mean {st['abs_end_lat_mean']:.3f} / median {st['abs_end_lat_median']:.3f} m, "
+          f"fwd {st['end_fwd_mean']:.3f} m, in {BALL_END_FWD_RANGE} m {st['in_fwd_range']:.3f}, end speed {st['end_speed_mean']:.3f} m/s)")
+    print(f"  post contact: cost {pc['pc_cost']:.3f}, |v_lat| {pc['pc_lat_speed']:.3f}, "
+          f"|v_fwd| {pc['pc_fwd_speed']:.3f} m/s")
     for t, st in s["per_type"].items():
       print(f"  {t:<14}{st['n']:>6}{st['good']:>8.3f}")
     for b, st in s["per_abs_offset"].items():
