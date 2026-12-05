@@ -30,7 +30,9 @@ How well the post-contact ball speed reward is met, averaged over the steps
 after the first contact (the value of bs_post_contact_ball_speed before its
 weight, i.e. sqrt(v_fwd^2 + (lat_scale * v_lat)^2), doubled while the ball
 is behind the start line): pc_cost (m/s, lower is better), and its parts
-pc_lat_speed = mean |v_lat|, pc_fwd_speed = mean |v_fwd| (m/s, robot frame).
+pc_lat_speed = mean |v_lat|, pc_fwd_speed = mean |v_fwd| (m/s, robot frame),
+and how much the robot itself moves: pc_robot_speed (mean base |v_xy|, m/s)
+and pc_robot_dist (base path length after the contact, m).
 
 Output (--out): episodes.csv (one row per ball), summary.json, and
 success_vs_offset.png (good rate over the offset per ball type, one line per
@@ -79,7 +81,7 @@ def _recorder(env: ManagerBasedRlEnv, env_ids, **_) -> dict[str, torch.Tensor]:
     return {}
   ids = env_ids
   need = env.eval_counts[ids] < env.eval_episodes_per_env
-  pc_all = env.eval_pc[ids].clone()  # [n, 4]: steps, sum cost, sum |v_lat|, sum |v_fwd|
+  pc_all = env.eval_pc[ids].clone()  # [n, 5]: steps, sum cost, sum |v_lat|, sum |v_fwd|, sum robot |v_xy|
   env.eval_pc[ids] = 0.0
   ids = ids[need]
   if ids.numel() == 0:
@@ -115,6 +117,8 @@ def _recorder(env: ManagerBasedRlEnv, env_ids, **_) -> dict[str, torch.Tensor]:
     "pc_cost": torch.where(has_pc, pc[:, 1] / steps, nan).cpu(),
     "pc_lat_speed": torch.where(has_pc, pc[:, 2] / steps, nan).cpu(),
     "pc_fwd_speed": torch.where(has_pc, pc[:, 3] / steps, nan).cpu(),
+    "pc_robot_speed": torch.where(has_pc, pc[:, 4] / steps, nan).cpu(),
+    "pc_robot_dist": torch.where(has_pc, pc[:, 4] * env.step_dt, nan).cpu(),
     "length_s": (env.episode_length_buf[ids] * env.step_dt).cpu(),
     "bearing_deg": env.bs_spawn_bearing_deg[ids].cpu(),
   })
@@ -148,8 +152,9 @@ def _track_post_contact(func):
     if getattr(env, "eval_recording", False) and hasattr(env, "bs_phase"):
       on = (env.bs_phase == _BS_CONTACT).float()
       _, _, v_fwd, v_lat = _ball_in_robot_frame(env)
+      robot_v = torch.norm(env.scene["robot"].data.root_link_lin_vel_w[:, :2], dim=-1)
       env.eval_pc += on[:, None] * torch.stack(
-        [torch.ones_like(value), value, v_lat.abs(), v_fwd.abs()], dim=-1
+        [torch.ones_like(value), value, v_lat.abs(), v_fwd.abs(), robot_v], dim=-1
       )
     return value
 
@@ -199,7 +204,7 @@ def build_env(args) -> tuple[RslRlVecEnvWrapper, dict, list[tuple[str, float]]]:
   term.func = _track_post_contact(term.func)
 
   env = ManagerBasedRlEnv(cfg=cfg, device=args.device)
-  env.eval_pc = torch.zeros(num_envs, 4, device=env.device)
+  env.eval_pc = torch.zeros(num_envs, 5, device=env.device)
   env.eval_center_tol = args.center_tol
   # Step-count curricula (bearing, pushes, ...) at their final stage.
   env.common_step_counter = 10**9
@@ -310,7 +315,7 @@ def summarize(table: list[dict], labels: list[str]) -> dict:
     s["post_contact"] = {
       "n": len(pr),
       **{k: float(np.mean([r[k] for r in pr])) if pr else float("nan")
-         for k in ("pc_cost", "pc_lat_speed", "pc_fwd_speed")},
+         for k in ("pc_cost", "pc_lat_speed", "pc_fwd_speed", "pc_robot_speed", "pc_robot_dist")},
     }
     s["per_type"] = {}
     for t in BALL_TYPES:
@@ -428,7 +433,8 @@ def main() -> None:
           f"|lat| mean {st['abs_end_lat_mean']:.3f} / median {st['abs_end_lat_median']:.3f} m, "
           f"fwd {st['end_fwd_mean']:.3f} m, in {BALL_END_FWD_RANGE} m {st['in_fwd_range']:.3f}, end speed {st['end_speed_mean']:.3f} m/s)")
     print(f"  post contact: cost {pc['pc_cost']:.3f}, |v_lat| {pc['pc_lat_speed']:.3f}, "
-          f"|v_fwd| {pc['pc_fwd_speed']:.3f} m/s")
+          f"|v_fwd| {pc['pc_fwd_speed']:.3f} m/s, robot speed {pc['pc_robot_speed']:.3f} m/s, "
+          f"robot path {pc['pc_robot_dist']:.3f} m")
     for t, st in s["per_type"].items():
       print(f"  {t:<14}{st['n']:>6}{st['good']:>8.3f}")
     for b, st in s["per_abs_offset"].items():
