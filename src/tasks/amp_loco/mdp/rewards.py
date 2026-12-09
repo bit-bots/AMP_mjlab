@@ -1489,14 +1489,6 @@ def ball_stop_post_contact_ball_speed(
   return speed * scale * _bs_phase_is(env, _BS_CONTACT).float()
 
 
-def _ball_fwd_of_robot(env: ManagerBasedRlEnv, ball_cfg: SceneEntityCfg, robot: Entity) -> torch.Tensor:
-  """Distance (m) of the ball in front of the robot base, along its heading
-  (negative behind it)."""
-  yaw = robot.data.heading_w
-  d = env.scene[ball_cfg.name].data.root_link_pos_w[:, :2] - robot.data.root_link_pos_w[:, :2]
-  return d[:, 0] * torch.cos(yaw) + d[:, 1] * torch.sin(yaw)
-
-
 def _bs_hold_progress(env: ManagerBasedRlEnv) -> torch.Tensor:
   """Time since the first contact / hold time, in [0, 1] (0 before it)."""
   s = env.bs_phase_steps.float() / env.bs_hold_steps.clamp(min=1).float()
@@ -1518,7 +1510,11 @@ def ball_stop_end_distance(
   behind the base (fwd < 0) gets little. Times the hold progress s (time
   since the first contact / hold time): weak right after the contact, full
   at the end of the hold time."""
-  fwd = _ball_fwd_of_robot(env, ball_cfg, env.scene[robot_cfg.name])
+  robot: Entity = env.scene[robot_cfg.name]
+  ball: Entity = env.scene[ball_cfg.name]
+  yaw = robot.data.heading_w
+  d = ball.data.root_link_pos_w[:, :2] - robot.data.root_link_pos_w[:, :2]
+  fwd = d[:, 0] * torch.cos(yaw) + d[:, 1] * torch.sin(yaw)
   lo, hi = fwd_range
   below = (lo - fwd).clamp(min=0.0) / std_below
   above = (fwd - hi).clamp(min=0.0) / std_above
@@ -1531,28 +1527,10 @@ def ball_stop_end_distance(
 def ball_stop_post_contact_robot_motion(
   env: ManagerBasedRlEnv,
   robot_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
-  ball_cfg: SceneEntityCfg | None = None,
-  follow_start: float = 0.30,
-  follow_gain: float = 2.0,
-  follow_max_speed: float = 0.5,
 ) -> torch.Tensor:
-  """After contact: |v_xy|^2 + w_z^2 of the base. Use with a negative weight.
-
-  With ``ball_cfg``: walking after a ball that lies ahead is allowed. Only
-  the planar speed above ``v_allowed = clamp(follow_gain * max(0, fwd -
-  follow_start), 0, follow_max_speed)`` counts, fwd = ball distance in front
-  of the base (m): ``max(0, |v_xy| - v_allowed)^2 + w_z^2``. A ball within
-  ``follow_start`` (or beside / behind the robot) allows nothing, so the
-  robot slows down as it closes in and stands once the ball is in front."""
+  """After contact: |v_xy|^2 + w_z^2 of the base. Use with a negative weight."""
   robot: Entity = env.scene[robot_cfg.name]
-  on = _bs_phase_is(env, _BS_CONTACT).float()
-  if ball_cfg is None:
-    return _base_planar_speed_sq(robot) * on
-  fwd = _ball_fwd_of_robot(env, ball_cfg, robot)
-  allowed = (follow_gain * (fwd - follow_start).clamp(min=0.0)).clamp(max=follow_max_speed)
-  v = torch.norm(robot.data.root_link_lin_vel_w[:, :2], dim=-1)
-  w = robot.data.root_link_ang_vel_w[:, 2]
-  return ((v - allowed).clamp(min=0.0).square() + w.square()) * on
+  return _base_planar_speed_sq(robot) * _bs_phase_is(env, _BS_CONTACT).float()
 
 
 def ball_stop_foot_medial_alignment(
@@ -1602,8 +1580,6 @@ def ball_stop_feet_closed(
   robot_cfg: SceneEntityCfg = SceneEntityCfg(
     "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
   ),
-  ball_cfg: SceneEntityCfg | None = None,
-  contact_free_dist: tuple[float, float] = (0.30, 0.50),
 ) -> torch.Tensor:
   """Feet close together so the ball cannot end up between the legs.
 
@@ -1620,11 +1596,7 @@ def ball_stop_feet_closed(
   within 10 cm of the line, fading to 0 at 50 cm. Before the launch (idle)
   the line is the planned one through the start position, so a robot that
   already stands on it gets the reward from the start; after the launch it
-  is the actual (aimed) line. After the first contact g = 1, or with
-  ``ball_cfg``: g = max(1 - smoothstep(contact_free_dist, fwd), s^2), fwd =
-  ball distance in front of the base, s = hold progress: full while the ball
-  lies within ~30 cm in front (or beside / behind the robot) and at the end
-  of the hold time, ~0 while a ball rolled ahead and the robot walks after it.
+  is the actual (aimed) line. After the first contact g = 1.
   """
   robot: Entity = env.scene[robot_cfg.name]
   feet = robot.data.body_link_pos_w[:, robot_cfg.body_ids, :2]
@@ -1639,13 +1611,7 @@ def ball_stop_feet_closed(
   rel = mid - o
   dist_line = (rel[:, 0] * d[:, 1] - rel[:, 1] * d[:, 0]).abs()
   g = 1.0 - _smoothstep(gate_full_dist, gate_zero_dist, dist_line)
-  if ball_cfg is None:
-    g_contact = torch.ones_like(g)
-  else:
-    fwd = _ball_fwd_of_robot(env, ball_cfg, robot)
-    near = 1.0 - _smoothstep(contact_free_dist[0], contact_free_dist[1], fwd)
-    g_contact = torch.maximum(near, _bs_hold_progress(env).square())
-  g = torch.where(_bs_phase_is(env, _BS_CONTACT), g_contact, g)
+  g = torch.where(_bs_phase_is(env, _BS_CONTACT), torch.ones_like(g), g)
   return r * g
 
 

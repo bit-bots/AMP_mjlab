@@ -77,7 +77,7 @@ BALL_BEARING_DEG_STAGES = [0.0, 15.0, 30.0, 45.0]
 # (1.0, 3.0); shortened so the ball does not just lie there for long.
 BALL_IDLE_TIME_RANGE_S = (0.2, 0.6)
 # After the first contact the robot holds this long (s), then success.
-BALL_HOLD_TIME_RANGE_S = (2.0, 3.5)  # was (1.0, 2.0): time to walk after the ball and stop
+BALL_HOLD_TIME_RANGE_S = (1.0, 2.0)
 # Ball speed when it reaches the robot (m/s, approximate).
 BALL_ARRIVAL_SPEED_RANGE = (0.5, 2.0)
 # Lateral aim offset at the robot base: N(0, BALL_AIM_STD) meters, not
@@ -495,25 +495,16 @@ def piplus_amp_ball_stop_env_cfg(
       "sat_dist": 0.2,
     },
   )
-  # After contact: robot base still moving (|v_xy|^2 + w_z^2). Walking after
-  # a ball that lies ahead is free up to v_allowed = clamp(2 * (fwd - 0.30),
-  # 0, 0.5) m/s (fwd = ball distance in front of the base), so the robot
-  # slows down as it closes in and stands once the ball is within 30 cm.
+  # After contact: robot base still moving (|v_xy|^2 + w_z^2).
   cfg.rewards["bs_post_contact_robot_motion"] = RewardTermCfg(
     func=amp_mdp.ball_stop_post_contact_robot_motion,
     weight=-2.0,
-    params={
-      "ball_cfg": copy.deepcopy(_ball),
-      "follow_start": BALL_END_FWD_RANGE[1],
-      "follow_gain": 2.0,
-      "follow_max_speed": 0.5,
-    },
   )
   # Feet close together (gap between the inner sole edges ~9.3 cm, legs
   # straight down), so the ball does not end up between the legs. Gaussian,
   # std 3 cm, times a gate on the lateral distance of the feet to the ball's
   # line: full within 10 cm, 0 beyond 50 cm (smoothstep), always full after
-  # contact (see ball_cfg below). Also in idle (planned line through the start position), so a
+  # contact. Also in idle (planned line through the start position), so a
   # robot already on the line gets it from the start. <= 1 per second.
   cfg.rewards["bs_feet_closed"] = RewardTermCfg(
     func=amp_mdp.ball_stop_feet_closed,
@@ -527,11 +518,6 @@ def piplus_amp_ball_stop_env_cfg(
       "robot_cfg": SceneEntityCfg(
         "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
       ),
-      # After contact only while the ball lies within ~30 cm in front (fading
-      # out to 50 cm) or near the end of the hold time (s^2), not while the
-      # robot walks after a ball that rolled ahead.
-      "ball_cfg": copy.deepcopy(_ball),
-      "contact_free_dist": (BALL_END_FWD_RANGE[1], 0.50),
     },
   )
   # Hold time after contact passed: one-shot success bonus, 250 * 0.02 = 5.
