@@ -264,12 +264,23 @@ def ball_stop_aim_curriculum(
   the finished episode. Every ``eval_episodes`` ended episodes the rate is
   checked; at ``>= promote_rate`` the next stage's sigma is written into the
   ``aim_std`` param of ``event_name``. Stages only go up.
+
+  "Ignore" balls (``env.bs_ignore``, rolled away / across, the robot should
+  stand) do not count for the promotion. Logged over the same windows:
+  ``ignore_success_rate`` (ended without a fall or time-out) and
+  ``ignore_robot_dist`` (mean distance, m, of the base from its start
+  position at the end of an ignore episode).
   """
   if not hasattr(env, "bs_aim_stage"):
     env.bs_aim_stage = min(max(start_stage, 0), len(stages) - 1)
     env.bs_aim_eps = 0
     env.bs_aim_good = 0
     env.bs_aim_last_rate = 0.0
+    env.bs_ign_eps = 0
+    env.bs_ign_good = 0
+    env.bs_ign_dist = 0.0
+    env.bs_ign_last_rate = 0.0
+    env.bs_ign_last_dist = 0.0
   params = env.event_manager.get_term_cfg(event_name).params
 
   def _apply(stage: int) -> None:
@@ -291,6 +302,18 @@ def ball_stop_aim_curriculum(
       from .rewards import ball_behind_start
 
       ball = env.scene[ball_name]
+      ignore = getattr(env, "bs_ignore", None)
+      if ignore is not None:
+        ign_ids = ids[ignore[ids]]
+        if ign_ids.numel() > 0:
+          robot = env.scene["robot"]
+          d = torch.norm(
+            robot.data.root_link_pos_w[ign_ids, :2] - env.bs_start_xy[ign_ids], dim=-1
+          )
+          env.bs_ign_eps += int(ign_ids.numel())
+          env.bs_ign_good += int(env.bs_success[ign_ids].sum().item())
+          env.bs_ign_dist += float(d.sum().item())
+        ids = ids[~ignore[ids]]
       good = env.bs_success[ids] & ~ball_behind_start(env, ball, ids, tol=behind_tol)
       if promote_on_band and prev_stage_param is not None and hasattr(env, "bs_aim_offset"):
         lo = stages[env.bs_aim_stage - 1] if env.bs_aim_stage > 0 else 0.0
@@ -306,9 +329,17 @@ def ball_stop_aim_curriculum(
           _apply(env.bs_aim_stage)
         env.bs_aim_eps = 0
         env.bs_aim_good = 0
+        if env.bs_ign_eps > 0:
+          env.bs_ign_last_rate = env.bs_ign_good / env.bs_ign_eps
+          env.bs_ign_last_dist = env.bs_ign_dist / env.bs_ign_eps
+        env.bs_ign_eps = 0
+        env.bs_ign_good = 0
+        env.bs_ign_dist = 0.0
 
   return {
     "stage": torch.tensor(float(env.bs_aim_stage)),
     stage_param: torch.tensor(float(stages[env.bs_aim_stage])),
     "not_behind_rate": torch.tensor(float(env.bs_aim_last_rate)),
+    "ignore_success_rate": torch.tensor(float(env.bs_ign_last_rate)),
+    "ignore_robot_dist": torch.tensor(float(env.bs_ign_last_dist)),
   }

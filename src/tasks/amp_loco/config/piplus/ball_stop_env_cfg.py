@@ -7,6 +7,11 @@ still; after a 1-2 s hold the episode ends with a success bonus. A ball that
 passes, stops short or rolls away ends the episode without a penalty. Phase
 logic: ball_stop_cycle / reset_ball_stop (mdp/events.py).
 
+A share of the balls (BALL_IGNORE_PROB) are "ignore" balls: they are rolled
+away from the robot or across in front of it, never toward the line through
+its start pose, and the robot should just stand (same rewards as in the idle
+phase). Every ball that comes at the robot from the front is to be stopped.
+
 Built on the flat AMP locomotion env, so the AMP discriminator reward (added
 by the AMP runner, see rl_cfg.py) and the base regularization rewards stay in.
 
@@ -123,6 +128,27 @@ BALL_DISTRACTOR_START_RANGE_S = (0.0, 3.0)
 BALL_DISTRACTOR_DURATION_RANGE_S = (0.2, 1.0)
 BALL_DISTRACTOR_DIST_RANGE = (0.5, 5.0)
 BALL_DISTRACTOR_HALF_FOV_DEG = 45.0
+# "Ignore" balls (phase BS_IGNORE, see ball_stop_cycle in mdp/events.py): a
+# share of the balls rolls away from the robot or across in front of it,
+# never toward its start line, and the robot should stand still: the idle
+# rewards (bs_idle_still, bs_idle_displacement) apply, all ball-stop rewards
+# are off, and after BALL_IGNORE_TIME_RANGE_S the episode ends with the
+# success bonus. Before the launch they look like any other ball.
+# - start: BALL_IGNORE_SPAWN_DIST_RANGE m away, within
+#   +/- BALL_IGNORE_SPAWN_BEARING_DEG of the robot's heading;
+# - direction at angle phi to the robot's start heading: with
+#   BALL_IGNORE_CROSS_PROB across, |phi| in BALL_IGNORE_CROSS_ANGLE_DEG, else
+#   away, |phi| below that (never toward the robot: cos(phi) >= 0);
+# - launch speed BALL_IGNORE_SPEED_RANGE m/s.
+# The critic gets the ignore flag (ball_stop_ignore); the actor has to tell
+# from the ball's motion. Not counted for the aim curriculum.
+BALL_IGNORE_PROB = 0.3
+BALL_IGNORE_SPAWN_DIST_RANGE = (0.8, 4.0)
+BALL_IGNORE_SPAWN_BEARING_DEG = 60.0
+BALL_IGNORE_CROSS_PROB = 0.5
+BALL_IGNORE_CROSS_ANGLE_DEG = (70.0, 90.0)
+BALL_IGNORE_SPEED_RANGE = (0.5, 3.0)
+BALL_IGNORE_TIME_RANGE_S = (2.0, 3.5)
 # "Ball behind the robot" (curriculum + post-contact ball speed penalty):
 # more than this many meters behind the line through the robot's start
 # position, perpendicular to its start heading.
@@ -325,6 +351,12 @@ def piplus_amp_ball_stop_env_cfg(
   cfg.observations["critic"].terms["ball_behind_depth"] = ObservationTermCfg(
     func=amp_mdp.ball_behind_depth_obs,
     params={"ball_name": BALL_NAME},
+  )
+  # "Ignore" ball flag: critic only (privileged). Must stay the LAST critic
+  # term: scripts/pad_critic_obs.py relies on that to load checkpoints
+  # trained without it.
+  cfg.observations["critic"].terms["ball_stop_ignore"] = ObservationTermCfg(
+    func=amp_mdp.ball_stop_ignore_obs,
   )
   # Actor ball position: noisy and delayed in the world frame, like the kick
   # task, but the isotropic std grows with the ball distance
@@ -559,6 +591,9 @@ def piplus_amp_ball_stop_env_cfg(
       "distractor_duration_range_s": BALL_DISTRACTOR_DURATION_RANGE_S,
       "distractor_dist_range": BALL_DISTRACTOR_DIST_RANGE,
       "distractor_half_fov_deg": BALL_DISTRACTOR_HALF_FOV_DEG,
+      "ignore_prob": BALL_IGNORE_PROB,
+      "ignore_spawn_dist_range": BALL_IGNORE_SPAWN_DIST_RANGE,
+      "ignore_spawn_bearing_deg": BALL_IGNORE_SPAWN_BEARING_DEG,
     },
   )
   cfg.events["ball_stop_cycle"] = EventTermCfg(
@@ -583,6 +618,10 @@ def piplus_amp_ball_stop_env_cfg(
       # Ball farther than this from the robot while incoming = miss; above
       # the far spawn distance.
       "miss_max_dist": 8.0,
+      "ignore_cross_prob": BALL_IGNORE_CROSS_PROB,
+      "ignore_cross_angle_deg": BALL_IGNORE_CROSS_ANGLE_DEG,
+      "ignore_speed_range": BALL_IGNORE_SPEED_RANGE,
+      "ignore_time_range_s": BALL_IGNORE_TIME_RANGE_S,
     },
   )
 

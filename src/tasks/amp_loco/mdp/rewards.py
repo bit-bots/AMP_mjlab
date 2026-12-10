@@ -1154,7 +1154,7 @@ def self_collision_cost(
 # runs after the rewards, so every term here sees the phase of the previous
 # step (one step = 0.02 s lag, the same for all terms).
 
-_BS_IDLE, _BS_INCOMING, _BS_CONTACT = 0, 1, 2
+_BS_IDLE, _BS_INCOMING, _BS_CONTACT, _BS_IGNORE = 0, 1, 2, 3
 
 
 def _bs_phase_is(env: ManagerBasedRlEnv, phase: int) -> torch.Tensor:
@@ -1162,6 +1162,12 @@ def _bs_phase_is(env: ManagerBasedRlEnv, phase: int) -> torch.Tensor:
   if p is None:
     return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
   return p == phase
+
+
+def _bs_stand_phase(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Phases where the robot should stand still: idle (ball not launched
+  yet) and ignore (ball rolls away / across, see BS_IGNORE in events.py)."""
+  return _bs_phase_is(env, _BS_IDLE) | _bs_phase_is(env, _BS_IGNORE)
 
 
 def _base_planar_speed_sq(robot: Entity) -> torch.Tensor:
@@ -1176,11 +1182,12 @@ def ball_stop_idle_still(
   std: float = 0.2,
   robot_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Idle phase (ball not launched yet): exp(-(|v_xy|^2 + w_z^2) / std^2) of
-  the base, so standing still scores 1. 0 in the other phases."""
+  """Idle phase (ball not launched yet) and ignore phase (ball launched
+  away / across, see BS_IGNORE): exp(-(|v_xy|^2 + w_z^2) / std^2) of the
+  base, so standing still scores 1. 0 in the other phases."""
   robot: Entity = env.scene[robot_cfg.name]
   r = torch.exp(-_base_planar_speed_sq(robot) / std**2)
-  return r * _bs_phase_is(env, _BS_IDLE).float()
+  return r * _bs_stand_phase(env).float()
 
 
 def ball_stop_idle_displacement(
@@ -1188,10 +1195,11 @@ def ball_stop_idle_displacement(
   tolerance: float = 0.25,
   robot_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Idle phase: how far (m) the base has moved away from where it stood at
-  the episode start (env.bs_start_xy), beyond ``tolerance``. Use with a
-  negative weight: the robot must stay in place until the ball is launched,
-  not walk to the ball early.
+  """Idle and ignore phase: how far (m) the base has moved away from where
+  it stood at the episode start (env.bs_start_xy), beyond ``tolerance``. Use
+  with a negative weight: the robot must stay in place until the ball is
+  launched, not walk to the ball early, and must not follow a ball that
+  rolls away or across (BS_IGNORE).
 
   The tolerance absorbs the drift right after reset: episodes start from
   walk/run clip frames (RSI), so the robot may still be moving a bit.
@@ -1201,7 +1209,7 @@ def ball_stop_idle_displacement(
   if start is None:
     return torch.zeros(env.num_envs, device=env.device)
   d = torch.norm(robot.data.root_link_pos_w[:, :2] - start, dim=-1)
-  return torch.clamp(d - tolerance, min=0.0) * _bs_phase_is(env, _BS_IDLE).float()
+  return torch.clamp(d - tolerance, min=0.0) * _bs_stand_phase(env).float()
 
 
 def ball_stop_intercept(

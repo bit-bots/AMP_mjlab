@@ -186,6 +186,9 @@ def build_env(args) -> tuple[RslRlVecEnvWrapper, dict, list[tuple[str, float]]]:
   cfg.curriculum["eval_recorder"] = CurriculumTermCfg(func=_recorder, params={})
   reset_ball = cfg.events["reset_ball"].params
   reset_ball["far_prob"] = 0.0
+  # Only balls to stop here ("ignore" balls rolling away / across are not
+  # part of this eval).
+  reset_ball["ignore_prob"] = 0.0
   reset_ball["spawn_bearing_deg"] = args.bearing_deg
   if not args.robustness:
     reset_ball["respawn_prob"] = 0.0

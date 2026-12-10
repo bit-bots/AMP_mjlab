@@ -459,11 +459,32 @@ def ball_stop_state_obs(
     phase = getattr(env, "bs_phase", None)
     if phase is None:
         return torch.zeros(env.num_envs, 4, device=env.device)
-    onehot = torch.nn.functional.one_hot(phase, num_classes=3).float()
+    # The ignore phase (BS_IGNORE = 3) shows as "incoming" here, with the
+    # fraction of its run time as progress; ball_stop_ignore_obs tells the
+    # two apart (kept out of this term so its size stays the same).
+    ignore = phase == 3
+    onehot = torch.nn.functional.one_hot(phase.clamp(max=2), num_classes=3).float()
+    onehot[ignore] = torch.tensor([0.0, 1.0, 0.0], device=env.device)
     steps = env.bs_phase_steps.float()
     idle_prog = env.episode_length_buf.float() / env.bs_launch_step.float().clamp(min=1.0)
-    incoming_prog = steps * env.step_dt / incoming_horizon_s
+    incoming_prog = torch.where(
+        ignore,
+        steps / env.bs_hold_steps.float().clamp(min=1.0),
+        steps * env.step_dt / incoming_horizon_s,
+    )
     contact_prog = steps / env.bs_hold_steps.float().clamp(min=1.0)
     progress = torch.stack([idle_prog, incoming_prog, contact_prog], dim=-1)
     progress = (progress * onehot).sum(-1, keepdim=True).clamp(0.0, 1.0)
     return torch.cat([onehot, progress], dim=-1)
+
+
+def ball_stop_ignore_obs(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """Critic-only: 1 if this episode's ball is an "ignore" ball (rolled away
+    from the robot or across in front of it, see BS_IGNORE in
+    mdp/events.py; the robot should just stand), else 0. Known from the
+    reset on, also before the launch. Privileged: the actor has to tell from
+    the ball's motion."""
+    flag = getattr(env, "bs_ignore", None)
+    if flag is None:
+        return torch.zeros(env.num_envs, 1, device=env.device)
+    return flag.float().unsqueeze(-1)
