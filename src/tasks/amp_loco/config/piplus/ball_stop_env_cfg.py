@@ -85,7 +85,9 @@ BALL_IDLE_TIME_RANGE_S = (0.2, 0.6)
 BALL_HOLD_TIME_RANGE_S = (1.0, 2.0)
 # Ball speed when it reaches the robot (m/s, approximate).
 BALL_ARRIVAL_SPEED_RANGE = (0.5, 2.0)
-# Lateral aim offset at the robot base: N(0, BALL_AIM_STD) meters, not
+# Lateral aim offset: where the ball's path crosses the line under the robot
+# (through its start position, perpendicular to its start heading; see
+# aim_on_start_line in ball_stop_cycle). N(0, BALL_AIM_STD) meters, not
 # clipped (BALL_AIM_CLIP = None; a float clips to +/- that value).
 BALL_AIM_CLIP = None
 # Aim sigma curriculum (m): next stage once at least BALL_AIM_PROMOTE_RATE of
@@ -621,6 +623,12 @@ def piplus_amp_ball_stop_env_cfg(
       "aim_std": BALL_AIM_STD,
       "aim_clip": BALL_AIM_CLIP,
       "aim_dist": aim_dist,
+      # The aim offset is where the ball crosses the line under the robot
+      # (through its start position, perpendicular to its start heading):
+      # every ball crosses it within the aim bound (<= 1.2 m) of the base,
+      # from any bearing (was: offset perpendicular to the ball's line of
+      # sight, so steep balls crossed up to 1.2 / cos(bearing) m away).
+      "aim_on_start_line": True,
       "aim_bound": BALL_AIM_BOUND_STAGES[0],
       "aim_bound_prev": 0.0,
       "aim_mix": BALL_AIM_MIX,

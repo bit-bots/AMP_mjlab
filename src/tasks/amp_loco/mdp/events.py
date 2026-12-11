@@ -922,6 +922,7 @@ def ball_stop_cycle(
     miss_min_time_s: float = 0.5,
     miss_max_dist: float = 6.0,
     aim_dist: str = "gaussian",
+    aim_on_start_line: bool = False,
     aim_bound: float = 0.5,
     aim_bound_prev: float = 0.0,
     aim_mix: tuple[float, float, float] = (0.5, 0.3, 0.2),
@@ -935,8 +936,11 @@ def ball_stop_cycle(
     """Step event: advance the ball-stopping phases (see the section comment).
 
     - Idle -> incoming at the episode's launch step: the ball is rolled from
-      where it lies toward the robot base, with a lateral aim offset
-      (perpendicular to the path) from ``_sample_aim_offset``: ``aim_dist``
+      where it lies toward the robot base, with a lateral aim offset from
+      ``_sample_aim_offset`` (``aim_on_start_line=False``: perpendicular to
+      the line ball -> base at the launch; True: along the line through the
+      robot's start position, perpendicular to its start heading, i.e. the
+      ball crosses that line ``offset`` m beside the start position): ``aim_dist``
       "gaussian" ~ N(0, ``aim_std``), clipped to +/- ``aim_clip`` meters
       unless None, or "mixture" (uniform / newest band / center, bounded by
       ``aim_bound``), so that it arrives with ``arrival_speed_range`` m/s
@@ -1051,7 +1055,17 @@ def ball_stop_cycle(
     if force_offset is not None:
         offset = force_offset[ids].clone()
     env.bs_aim_offset[ids] = offset
-    path = to_robot + lateral * offset.unsqueeze(-1)
+    if aim_on_start_line:
+        # Aim point on the line through the robot's START position,
+        # perpendicular to its start heading (the "behind" line), ``offset``
+        # meters to the side of the start position: the ball crosses that
+        # line at most the aim bound from the base, from any bearing.
+        fwd = env.bs_start_fwd[ids]
+        line_lat = torch.stack([-fwd[:, 1], fwd[:, 0]], dim=-1)
+        aim = env.bs_start_xy[ids] + line_lat * offset.unsqueeze(-1)
+        path = aim - ball_xy[ids]
+    else:
+        path = to_robot + lateral * offset.unsqueeze(-1)
     path_len = torch.norm(path, dim=-1).clamp(min=1e-6)
     direction = path / path_len.unsqueeze(-1)
     v_arr = sample_uniform(arrival_speed_range[0], arrival_speed_range[1], (n,), device=dev)
