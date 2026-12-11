@@ -1448,7 +1448,13 @@ def ball_stop_behind_shaping(
     first = first | respawned
   prev = torch.where(first, phi, prev)
   env.bs_behind_phi_prev = phi.clone()
-  return (gamma * phi - prev) / env.step_dt
+  r = (gamma * phi - prev) / env.step_dt
+  # "Ignore" balls may lie / roll behind the start line: not the robot's
+  # doing, no shaping.
+  ignore = getattr(env, "bs_ignore", None)
+  if ignore is not None:
+    r = torch.where(ignore, torch.zeros_like(r), r)
+  return r
 
 
 def ball_stop_post_contact_ball_speed(

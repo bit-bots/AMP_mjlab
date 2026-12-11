@@ -537,9 +537,10 @@ def _rolling_ball_velocity(
 #   BS_INCOMING ball was launched toward the robot (after a random idle time)
 #   BS_CONTACT  the robot touched the ball; after a random hold time the
 #               episode ends successfully (env.bs_success)
-#   BS_IGNORE   "ignore" ball (env.bs_ignore, drawn per ball at reset): it was
-#               launched AWAY from the robot or across in front of it, never
-#               toward the line through the robot's start pose. The robot
+#   BS_IGNORE   "ignore" ball (env.bs_ignore, drawn per ball at reset): it lies
+#               anywhere around the robot and was launched AWAY from it or
+#               across, never closer to it and never toward the line through
+#               the robot's start pose. The robot
 #               should just stand; after a random time the episode ends
 #               successfully. No contact / miss checks.
 # A ball that passes the robot, stops short or rolls away without contact
@@ -683,9 +684,10 @@ def reset_ball_stop(
 
     "Ignore" balls (``env.bs_ignore``): with probability ``ignore_prob`` the
     ball spawns ``ignore_spawn_dist_range`` meters away within +/-
-    ``ignore_spawn_bearing_deg`` of the robot's heading (never far) and is
-    later launched away from the robot or across in front of it
-    (``ball_stop_cycle``, phase BS_IGNORE). The idle phase is the same as for
+    ``ignore_spawn_bearing_deg`` of the robot's heading (180 = anywhere
+    around it; never far) and is later launched away from the robot or
+    across, never toward it or toward its start line
+    (``_launch_ignore_balls``, phase BS_IGNORE). The idle phase is the same as for
     a normal ball, so the robot cannot tell them apart before the launch.
 
     Eval overrides: ``env.bs_force_far`` (bool per env) replaces the far draw,
@@ -849,23 +851,41 @@ def _launch_ignore_balls(
     ids: torch.Tensor,
     ball: Entity,
     ball_xy: torch.Tensor,
-    cross_prob: float,
-    cross_angle_deg: tuple[float, float],
+    edge_prob: float,
+    edge_band_deg: float,
     speed_range: tuple[float, float],
     time_range_s: tuple[float, float],
 ) -> None:
-    """Launch the "ignore" balls ``ids`` (see ``ball_stop_cycle``)."""
+    """Launch the "ignore" balls ``ids`` (see ``ball_stop_cycle``).
+
+    Allowed directions (angle phi to the robot's start heading): the ball
+    must (a) not come closer to the robot's start position (within +/- 90 deg
+    of the outward radial direction, bearing beta) and (b) not move toward
+    the line through the start position, perpendicular to the start heading
+    (h = 0 deg for a ball in front of it, 180 deg behind). Both are 180 deg
+    half planes; with delta = wrap(beta - h) in [-90, 90] the allowed cone
+    is [h + max(delta, 0) - 90, h + min(delta, 0) + 90] (width 180 - |delta|).
+    With probability ``edge_prob`` phi lies within ``edge_band_deg`` of one
+    of its two edges (across: past the robot, or along the line), else
+    uniform in between (away). The closest approach is the start distance.
+    """
     n, dev = ids.shape[0], env.device
-    cross = torch.rand(n, device=dev) < cross_prob
-    lo, hi = (math.radians(a) for a in cross_angle_deg)
-    phi = torch.where(
-        cross,
-        sample_uniform(lo, hi, (n,), device=dev),
-        sample_uniform(0.0, lo, (n,), device=dev),
-    )
-    phi = phi * torch.where(torch.rand(n, device=dev) < 0.5, -1.0, 1.0)
     fwd = env.bs_start_fwd[ids]
     lat = torch.stack([-fwd[:, 1], fwd[:, 0]], dim=-1)
+    rel = ball_xy[ids] - env.bs_start_xy[ids]
+    beta = torch.atan2((rel * lat).sum(-1), (rel * fwd).sum(-1))
+    front = (rel * fwd).sum(-1) >= 0.0
+    h = torch.where(front, torch.zeros_like(beta), torch.full_like(beta, math.pi))
+    delta = torch.remainder(beta - h + math.pi, 2.0 * math.pi) - math.pi
+    lo = h + delta.clamp(min=0.0) - math.pi / 2
+    hi = h + delta.clamp(max=0.0) + math.pi / 2
+    width = hi - lo
+    band = torch.minimum(torch.full_like(width, math.radians(edge_band_deg)), width / 2)
+    u = torch.rand(n, device=dev)
+    at_lo = torch.rand(n, device=dev) < 0.5
+    edge_phi = torch.where(at_lo, lo + u * band, hi - u * band)
+    mid_phi = lo + band + u * (width - 2.0 * band)
+    phi = torch.where(torch.rand(n, device=dev) < edge_prob, edge_phi, mid_phi)
     direction = fwd * torch.cos(phi).unsqueeze(-1) + lat * torch.sin(phi).unsqueeze(-1)
     speed = sample_uniform(speed_range[0], speed_range[1], (n,), device=dev)
     radius = env.sim.model.geom_size[
@@ -907,8 +927,8 @@ def ball_stop_cycle(
     aim_mix: tuple[float, float, float] = (0.5, 0.3, 0.2),
     aim_center_std: float = 0.1,
     reset_event_name: str = "reset_ball",
-    ignore_cross_prob: float = 0.5,
-    ignore_cross_angle_deg: tuple[float, float] = (70.0, 90.0),
+    ignore_edge_prob: float = 0.5,
+    ignore_edge_band_deg: float = 20.0,
     ignore_speed_range: tuple[float, float] = (0.5, 3.0),
     ignore_time_range_s: tuple[float, float] = (2.0, 3.5),
 ) -> None:
@@ -935,12 +955,12 @@ def ball_stop_cycle(
       the robot along its path, slower than ``miss_stop_speed`` after
       ``miss_min_time_s``, or farther than ``miss_max_dist`` from the robot.
     - "Ignore" balls (``env.bs_ignore``) go to BS_IGNORE at the launch
-      instead: rolled at ``ignore_speed_range`` m/s (launch speed) in a
-      direction at angle phi to the robot's START heading with cos(phi) >= 0,
-      so the ball never moves toward the start line: with probability
-      ``ignore_cross_prob`` across (|phi| in ``ignore_cross_angle_deg``),
-      else away (|phi| below that range). ``env.bs_success`` after
-      ``ignore_time_range_s`` seconds (the robot should just stand).
+      instead: rolled at ``ignore_speed_range`` m/s (launch speed) away
+      from the robot or across, never closer to it and never toward its
+      start line (``_launch_ignore_balls``; ``ignore_edge_prob`` of them
+      within ``ignore_edge_band_deg`` of the edges of the allowed cone).
+      ``env.bs_success`` after ``ignore_time_range_s`` seconds (the robot
+      should just stand).
     - Respawn (``env.bs_respawn_step``, drawn by ``reset_ball_stop``): before
       any contact, the ball is placed anew by the ``reset_event_name`` event
       (with its current params) and ``env.bs_respawned`` is set for the next
@@ -1013,7 +1033,7 @@ def ball_stop_cycle(
     ign = env.bs_ignore[ids]
     if ign.any():
         _launch_ignore_balls(
-            env, ids[ign], ball, ball_xy, ignore_cross_prob, ignore_cross_angle_deg,
+            env, ids[ign], ball, ball_xy, ignore_edge_prob, ignore_edge_band_deg,
             ignore_speed_range, ignore_time_range_s,
         )
         ids = ids[~ign]
