@@ -236,8 +236,16 @@ def ball_stop_aim_curriculum(
   stage_param: str = "aim_std",
   prev_stage_param: str | None = None,
   promote_on_band: bool = False,
+  stage_promote: dict[int, dict] | None = None,
 ) -> dict[str, torch.Tensor]:
   """Ball-stopping aim spread by stages, promoted by performance.
+
+  ``stage_promote``: {stage: {"promote_rate": r, "promote_on_band": bool}},
+  overrides of the promotion rule for leaving that stage (e.g. all balls of
+  the stage at a higher rate instead of the newest band only).
+  Stages may repeat a value (a stage that only adds ``stage_params``); the
+  newest band (``prev_stage_param``) is then that of the last stage with a
+  smaller value.
 
   ``stage_param``: the event param the stages set, ``aim_std`` (Gaussian
   sigma) or ``aim_bound`` (bound b of the "mixture" aim distribution, see
@@ -283,10 +291,14 @@ def ball_stop_aim_curriculum(
     env.bs_ign_last_dist = 0.0
   params = env.event_manager.get_term_cfg(event_name).params
 
+  def _prev_value(stage: int) -> float:
+    smaller = [v for v in stages[:stage] if v < stages[stage]]
+    return max(smaller) if smaller else 0.0
+
   def _apply(stage: int) -> None:
     params[stage_param] = stages[stage]
     if prev_stage_param is not None:
-      params[prev_stage_param] = stages[stage - 1] if stage > 0 else 0.0
+      params[prev_stage_param] = _prev_value(stage)
     for st in sorted((stage_params or {}).keys()):
       if st > stage:
         break
@@ -315,8 +327,10 @@ def ball_stop_aim_curriculum(
           env.bs_ign_dist += float(d.sum().item())
         ids = ids[~ignore[ids]]
       good = env.bs_success[ids] & ~ball_behind_start(env, ball, ids, tol=behind_tol)
-      if promote_on_band and prev_stage_param is not None and hasattr(env, "bs_aim_offset"):
-        lo = stages[env.bs_aim_stage - 1] if env.bs_aim_stage > 0 else 0.0
+      rule = (stage_promote or {}).get(env.bs_aim_stage, {})
+      on_band = rule.get("promote_on_band", promote_on_band)
+      if on_band and prev_stage_param is not None and hasattr(env, "bs_aim_offset"):
+        lo = _prev_value(env.bs_aim_stage)
         in_band = env.bs_aim_offset[ids].abs() >= lo
         good = good[in_band]
         ids = ids[in_band]
@@ -324,7 +338,8 @@ def ball_stop_aim_curriculum(
       env.bs_aim_good += int(good.sum().item())
       if env.bs_aim_eps >= eval_episodes:
         env.bs_aim_last_rate = env.bs_aim_good / env.bs_aim_eps
-        if env.bs_aim_last_rate >= promote_rate and env.bs_aim_stage < len(stages) - 1:
+        rate_needed = rule.get("promote_rate", promote_rate)
+        if env.bs_aim_last_rate >= rate_needed and env.bs_aim_stage < len(stages) - 1:
           env.bs_aim_stage += 1
           _apply(env.bs_aim_stage)
         env.bs_aim_eps = 0

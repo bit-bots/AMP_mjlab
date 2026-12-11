@@ -77,7 +77,7 @@ BALL_SPAWN_DIST_RANGE = (2.0, 4.0)
 # in front), per stage of the ball_aim_std curriculum (via BALL_STAGE_PARAMS):
 # the ball comes more and more from the side. It is still aimed at the robot
 # (plus the lateral aim offset, perpendicular to its path).
-BALL_BEARING_DEG_STAGES = [0.0, 15.0, 30.0, 45.0]
+BALL_BEARING_DEG_STAGES = [0.0, 15.0, 30.0, 45.0, 60.0]
 # Robot stands still this long (s) before the ball is launched. Was
 # (1.0, 3.0); shortened so the ball does not just lie there for long.
 BALL_IDLE_TIME_RANGE_S = (0.2, 0.6)
@@ -94,8 +94,10 @@ BALL_AIM_CLIP = None
 # through the start position, perpendicular to the start heading; distance
 # and speed do not matter). Threshold 0.65. Checked every
 # BALL_AIM_EVAL_EPISODES ended episodes (~45 iterations at 4096 envs).
-# Stage 3 keeps sigma 0.5 and adds harder balls (BALL_STAGE_PARAMS).
-BALL_AIM_STD_STAGES = [0.25, 0.375, 0.5, 0.5]
+# Stage 3 keeps sigma 0.5 and adds harder balls (BALL_STAGE_PARAMS). Stage 4
+# (reached at BALL_STAGE3_PROMOTE_RATE of all stage-3 balls) keeps the aim of
+# stage 3, brings balls from up to 60 deg and the "ignore" balls.
+BALL_AIM_STD_STAGES = [0.25, 0.375, 0.5, 0.5, 0.5]
 BALL_AIM_PROMOTE_RATE = 0.65
 BALL_AIM_EVAL_EPISODES = 20_000
 BALL_AIM_STD = BALL_AIM_STD_STAGES[0]
@@ -106,7 +108,7 @@ BALL_AIM_STD = BALL_AIM_STD_STAGES[0]
 # BALL_AIM_MIX = (uniform in [-b, b], uniform in the newest band
 # b_prev <= |offset| <= b, N(0, BALL_AIM_CENTER_STD) clipped to b).
 # Promotion counts only the balls of the newest band (BALL_AIM_PROMOTE_ON_BAND).
-BALL_AIM_BOUND_STAGES = [0.3, 0.6, 0.9, 1.2]
+BALL_AIM_BOUND_STAGES = [0.3, 0.6, 0.9, 1.2, 1.2]
 BALL_AIM_MIX = (0.5, 0.3, 0.2)
 BALL_AIM_CENTER_STD = 0.1
 # Play only, PLAY_AIM_OUTLIERS=1: more balls far from the center, for
@@ -116,6 +118,8 @@ BALL_AIM_CENTER_STD = 0.1
 BALL_AIM_PLAY_OUTLIER_MIX = (0.25, 0.65, 0.1)
 BALL_AIM_BAND_PROMOTE_RATE = 0.5  # newest band only: harder than the overall rate
 BALL_AIM_PROMOTE_ON_BAND = True
+# Stage 3 -> 4: all stage-3 balls (not only the newest band) at this rate.
+BALL_STAGE3_PROMOTE_RATE = 0.65
 # Robustness, per ball (no own rewards, see reset_ball_stop in mdp/events.py):
 # - the ball is put back to a new start position (a new ball) at a random
 #   time after its launch, before any contact;
@@ -128,8 +132,8 @@ BALL_DISTRACTOR_START_RANGE_S = (0.0, 3.0)
 BALL_DISTRACTOR_DURATION_RANGE_S = (0.2, 1.0)
 BALL_DISTRACTOR_DIST_RANGE = (0.5, 5.0)
 BALL_DISTRACTOR_HALF_FOV_DEG = 45.0
-# "Ignore" balls (phase BS_IGNORE, see ball_stop_cycle in mdp/events.py): a
-# share of the balls rolls away from the robot or across in front of it,
+# "Ignore" balls (phase BS_IGNORE, see ball_stop_cycle in mdp/events.py):
+# from curriculum stage 4 on (BALL_STAGE_PARAMS), a share of the balls rolls away from the robot or across in front of it,
 # never toward its start line, and the robot should stand still: the idle
 # rewards (bs_idle_still, bs_idle_displacement) apply, all ball-stop rewards
 # are off, and after BALL_IGNORE_TIME_RANGE_S the episode ends with the
@@ -142,7 +146,7 @@ BALL_DISTRACTOR_HALF_FOV_DEG = 45.0
 # - launch speed BALL_IGNORE_SPEED_RANGE m/s.
 # The critic gets the ignore flag (ball_stop_ignore); the actor has to tell
 # from the ball's motion. Not counted for the aim curriculum.
-BALL_IGNORE_PROB = 0.3
+BALL_IGNORE_PROB = 0.05  # stage 4 only, 0 before
 BALL_IGNORE_SPAWN_DIST_RANGE = (0.8, 4.0)
 BALL_IGNORE_SPAWN_BEARING_DEG = 60.0
 BALL_IGNORE_CROSS_PROB = 0.5
@@ -178,6 +182,14 @@ BALL_STAGE_PARAMS = {
   3: {
     "reset_ball": {"far_prob": BALL_FAR_PROB, "spawn_bearing_deg": BALL_BEARING_DEG_STAGES[3]},
     "ball_stop_cycle": {"loft_prob": BALL_LOFT_PROB},
+  },
+  # Stage 4: like stage 3 (aim bound 1.2 m, far / lofted balls), balls from
+  # up to 60 deg, plus BALL_IGNORE_PROB "ignore" balls.
+  4: {
+    "reset_ball": {
+      "spawn_bearing_deg": BALL_BEARING_DEG_STAGES[4],
+      "ignore_prob": BALL_IGNORE_PROB,
+    },
   },
 }
 # Ball friction: kick-env ranges (log-uniform), but a share of the balls
@@ -591,7 +603,7 @@ def piplus_amp_ball_stop_env_cfg(
       "distractor_duration_range_s": BALL_DISTRACTOR_DURATION_RANGE_S,
       "distractor_dist_range": BALL_DISTRACTOR_DIST_RANGE,
       "distractor_half_fov_deg": BALL_DISTRACTOR_HALF_FOV_DEG,
-      "ignore_prob": BALL_IGNORE_PROB,
+      "ignore_prob": 0.0,  # set by the ball_aim_std curriculum (stage 4)
       "ignore_spawn_dist_range": BALL_IGNORE_SPAWN_DIST_RANGE,
       "ignore_spawn_bearing_deg": BALL_IGNORE_SPAWN_BEARING_DEG,
     },
@@ -646,6 +658,9 @@ def piplus_amp_ball_stop_env_cfg(
       "prev_stage_param": "aim_bound_prev",
       "promote_on_band": BALL_AIM_PROMOTE_ON_BAND,
       "promote_rate": BALL_AIM_BAND_PROMOTE_RATE,
+      "stage_promote": {
+        3: {"promote_rate": BALL_STAGE3_PROMOTE_RATE, "promote_on_band": False},
+      },
     })
   elif aim_dist != "gaussian":
     raise ValueError(f"aim_dist must be 'gaussian' or 'mixture', got {aim_dist!r}")
@@ -668,8 +683,9 @@ def piplus_amp_ball_stop_env_cfg(
     cfg.curriculum["ball_aim_std"].params["start_stage"] = _stage
     cfg.events["ball_stop_cycle"].params["aim_std"] = BALL_AIM_STD_STAGES[_stage]
     cfg.events["ball_stop_cycle"].params["aim_bound"] = BALL_AIM_BOUND_STAGES[_stage]
-    cfg.events["ball_stop_cycle"].params["aim_bound_prev"] = (
-      BALL_AIM_BOUND_STAGES[_stage - 1] if _stage > 0 else 0.0
+    cfg.events["ball_stop_cycle"].params["aim_bound_prev"] = max(
+      [b for b in BALL_AIM_BOUND_STAGES[:_stage] if b < BALL_AIM_BOUND_STAGES[_stage]],
+      default=0.0,
     )
     # PLAY_AIM_OUTLIERS=1: mixture with most balls in the newest band of the
     # stage (see BALL_AIM_PLAY_OUTLIER_MIX), also for the Gaussian task. The
