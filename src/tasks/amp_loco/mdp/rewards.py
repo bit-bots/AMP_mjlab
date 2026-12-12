@@ -1218,9 +1218,21 @@ def ball_stop_intercept(
   on_line_tol: float = 0.05,
   start_line_tol: float = 0.15,
   lateral_only: bool = True,
+  target_on_start_line: bool = False,
   robot_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
   """Incoming phase: reward for stepping SIDEWAYS into the ball's path.
+
+  ``target_on_start_line=True``: the target is where the ball's path
+  crosses the START LINE (through env.bs_start_xy, perpendicular to the
+  start heading env.bs_start_fwd), i.e. the aim point of
+  ball_stop_cycle(aim_on_start_line=True). Only the base velocity ALONG the
+  start line toward that point counts, ``on_line_tol`` is the distance to
+  it along the start line and ``start_line_tol`` the distance to the start
+  line along the start heading. False: the old target, the foot of the
+  perpendicular from the start position onto the path, approached across
+  the path (differs by offset * sin(angle) along the path for oblique
+  balls).
 
   ``lateral_only=False`` restores the original version: reward for moving
   toward the closest point on the ball's path (any direction, so also
@@ -1253,10 +1265,25 @@ def ball_stop_intercept(
     r = torch.clamp(v_toward, 0.0, max_speed) / max_speed
     r = torch.where(dist < on_line_tol, torch.ones_like(r), r)
     return r * incoming.float()
-  n = torch.stack([-d[:, 1], d[:, 0]], dim=-1)  # lateral unit vector
-  target = o + d * ((env.bs_start_xy - o) * d).sum(-1, keepdim=True)
-  lat_err = ((target - p) * n).sum(-1)  # signed lateral distance to the path
-  along = ((p - env.bs_start_xy) * d).sum(-1)  # offset from start line
+  if target_on_start_line:
+    fwd = env.bs_start_fwd
+    n = torch.stack([-fwd[:, 1], fwd[:, 0]], dim=-1)  # along the start line
+    # o + t*d on the start line: (o + t*d - start) . fwd = 0. Stop balls
+    # cross the start line (path angle <= ~70 deg), so |d . fwd| is well
+    # above 0; the clamp only guards against division by zero.
+    d_fwd = (d * fwd).sum(-1)
+    d_fwd = torch.where(d_fwd.abs() < 1e-3, torch.full_like(d_fwd, -1e-3), d_fwd)
+    t = ((env.bs_start_xy - o) * fwd).sum(-1) / d_fwd
+    target = o + d * t.unsqueeze(-1)
+    # Signed distance to the crossing point along the start line, and the
+    # offset from the start line along the start heading.
+    lat_err = ((target - p) * n).sum(-1)
+    along = ((p - env.bs_start_xy) * fwd).sum(-1)
+  else:
+    n = torch.stack([-d[:, 1], d[:, 0]], dim=-1)  # lateral unit vector
+    target = o + d * ((env.bs_start_xy - o) * d).sum(-1, keepdim=True)
+    lat_err = ((target - p) * n).sum(-1)  # signed lateral distance to the path
+    along = ((p - env.bs_start_xy) * d).sum(-1)  # offset from start line
   v_lat = (robot.data.root_link_lin_vel_w[:, :2] * n).sum(-1)
   v_toward = v_lat * torch.sign(lat_err)
   r = torch.clamp(v_toward, 0.0, max_speed) / max_speed

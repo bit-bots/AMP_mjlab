@@ -455,6 +455,10 @@ def piplus_amp_ball_stop_env_cfg(
       "on_line_tol": 0.05,
       "start_line_tol": 0.15,
       "lateral_only": True,
+      # Target = crossing of the ball path with the start line (the aim
+      # point of ball_stop_cycle aim_on_start_line), not the foot of the
+      # perpendicular from the start position onto the path.
+      "target_on_start_line": True,
     },
   )
   # First robot-ball contact: one-shot, 250 * 0.02 = 5.
