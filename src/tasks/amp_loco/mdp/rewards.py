@@ -1656,6 +1656,54 @@ def ball_stop_feet_closed(
   return r * g
 
 
+def ball_stop_feet_spread(
+  env: ManagerBasedRlEnv,
+  max_dist: float = 0.45,
+  robot_cfg: SceneEntityCfg = SceneEntityCfg(
+    "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
+  ),
+) -> torch.Tensor:
+  """Feet too far apart (very wide sideways step / split or long lunge):
+  ``relu(d - max_dist)^2`` with ``d`` the horizontal distance between the two
+  ankle_roll_link origins (m). 0 up to ``max_dist``, so normal stances and
+  steps cost nothing; beyond it the cost grows quadratically, a gradient back
+  to ``max_dist``. All phases. Use with a negative weight.
+  """
+  robot: Entity = env.scene[robot_cfg.name]
+  feet = robot.data.body_link_pos_w[:, robot_cfg.body_ids, :2]
+  d = torch.norm(feet[:, 0] - feet[:, 1], dim=-1)
+  return torch.clamp(d - max_dist, min=0.0).square()
+
+
+def ball_stop_post_contact_feet_gap(
+  env: ManagerBasedRlEnv,
+  target_gap: float = 0.093,
+  sole_inset: float = 0.035,
+  ramp: bool = True,
+  robot_cfg: SceneEntityCfg = SceneEntityCfg(
+    "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
+  ),
+) -> torch.Tensor:
+  """After contact: wide stance, ``relu(gap - target_gap)`` (m), with gap
+  the sideways distance between the inner sole edges as in
+  ``ball_stop_feet_closed``. Linear, so the gradient toward closed feet is
+  the same however wide the stance (the Gaussian of bs_feet_closed is flat
+  there). ``ramp``: times the hold progress s (0 right after the first
+  contact, 1 at the end of the hold time), so stopping the ball comes first
+  and closing the feet after. Only in the contact phase. Use with a negative
+  weight.
+  """
+  robot: Entity = env.scene[robot_cfg.name]
+  feet = robot.data.body_link_pos_w[:, robot_cfg.body_ids, :2]
+  yaw = robot.data.heading_w
+  lateral = torch.stack([-torch.sin(yaw), torch.cos(yaw)], dim=-1)
+  gap = ((feet[:, 0] - feet[:, 1]) * lateral).sum(-1).abs() - 2.0 * sole_inset
+  r = torch.clamp(gap - target_gap, min=0.0) * _bs_phase_is(env, _BS_CONTACT).float()
+  if ramp and hasattr(env, "bs_hold_steps"):
+    r = r * _bs_hold_progress(env)
+  return r
+
+
 def ball_stop_success(env: ManagerBasedRlEnv) -> torch.Tensor:
   """One-shot: 1 in the step the episode ends successfully (same flag as the
   ball_stop_success termination)."""

@@ -573,6 +573,37 @@ def piplus_amp_ball_stop_env_cfg(
       ),
     },
   )
+  # After contact: wide stance, relu(gap - 0.093 m) between the inner sole
+  # edges (as bs_feet_closed), linear so there is a gradient also far from
+  # closed feet, times the hold progress (0 at the contact, 1 at the end).
+  # Gap 0.30 m at the end of the hold time: -0.8 per second.
+  cfg.rewards["bs_post_contact_feet_gap"] = RewardTermCfg(
+    func=amp_mdp.ball_stop_post_contact_feet_gap,
+    weight=-4.0,
+    params={
+      "target_gap": 0.093,
+      "sole_inset": 0.035,
+      "ramp": True,
+      "robot_cfg": SceneEntityCfg(
+        "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
+      ),
+    },
+  )
+  # Feet too far apart: relu(d - 0.45 m)^2, d = horizontal ankle distance.
+  # 0.45 m ~ p99 of the AMP reference clips (BallStop2: p50 0.26, max 0.52)
+  # and above p90 of the stage4_cl06 policy while the ball comes (0.40);
+  # that policy reached 0.69 m (wide sideways splits). Small: -0.2 per
+  # second at 0.60 m, -0.6 at 0.69 m.
+  cfg.rewards["bs_feet_spread"] = RewardTermCfg(
+    func=amp_mdp.ball_stop_feet_spread,
+    weight=-10.0,
+    params={
+      "max_dist": 0.45,
+      "robot_cfg": SceneEntityCfg(
+        "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
+      ),
+    },
+  )
   # Hold time after contact passed: one-shot success bonus, 250 * 0.02 = 5.
   cfg.rewards["bs_success"] = RewardTermCfg(
     func=amp_mdp.ball_stop_success,
