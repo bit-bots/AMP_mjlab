@@ -1658,21 +1658,22 @@ def ball_stop_feet_closed(
 
 def ball_stop_feet_spread(
   env: ManagerBasedRlEnv,
-  max_dist: float = 0.45,
+  max_dist: float = 0.42,
   robot_cfg: SceneEntityCfg = SceneEntityCfg(
     "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
   ),
 ) -> torch.Tensor:
   """Feet too far apart (very wide sideways step / split or long lunge):
-  ``relu(d - max_dist)^2`` with ``d`` the horizontal distance between the two
+  ``relu(d - max_dist)`` with ``d`` the horizontal distance between the two
   ankle_roll_link origins (m). 0 up to ``max_dist``, so normal stances and
-  steps cost nothing; beyond it the cost grows quadratically, a gradient back
-  to ``max_dist``. All phases. Use with a negative weight.
+  steps cost nothing; beyond it the cost grows linearly, the same gradient
+  back to ``max_dist`` right from the threshold. All phases. Use with a
+  negative weight.
   """
   robot: Entity = env.scene[robot_cfg.name]
   feet = robot.data.body_link_pos_w[:, robot_cfg.body_ids, :2]
   d = torch.norm(feet[:, 0] - feet[:, 1], dim=-1)
-  return torch.clamp(d - max_dist, min=0.0).square()
+  return torch.clamp(d - max_dist, min=0.0)
 
 
 def ball_stop_post_contact_feet_gap(

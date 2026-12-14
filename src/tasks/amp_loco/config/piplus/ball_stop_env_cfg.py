@@ -7,7 +7,7 @@ still; after a 1-2 s hold the episode ends with a success bonus. A ball that
 passes, stops short or rolls away ends the episode without a penalty. Phase
 logic: ball_stop_cycle / reset_ball_stop (mdp/events.py).
 
-From curriculum stage 4 on, a share of the balls (BALL_IGNORE_PROB) are
+From curriculum stage 2 on, a share of the balls (BALL_IGNORE_PROB) are
 "ignore" balls: anywhere in front of the robot, rolled away from it or across,
 never toward it or the line through its start pose, and the robot should
 just stand (same rewards as in the idle phase). Every ball that comes at the robot from the front is to be stopped.
@@ -98,7 +98,7 @@ BALL_AIM_CLIP = None
 # BALL_AIM_EVAL_EPISODES ended episodes (~45 iterations at 4096 envs).
 # Stage 3 keeps sigma 0.5 and adds harder balls (BALL_STAGE_PARAMS). Stage 4
 # (reached at BALL_STAGE3_PROMOTE_RATE of all stage-3 balls) keeps the aim of
-# stage 3, brings balls from up to 60 deg and the "ignore" balls.
+# stage 3 and brings balls from up to 60 deg. "Ignore" balls from stage 2 on.
 BALL_AIM_STD_STAGES = [0.25, 0.375, 0.5, 0.5, 0.5]
 BALL_AIM_PROMOTE_RATE = 0.65
 BALL_AIM_EVAL_EPISODES = 20_000
@@ -135,7 +135,7 @@ BALL_DISTRACTOR_DURATION_RANGE_S = (0.2, 1.0)
 BALL_DISTRACTOR_DIST_RANGE = (0.5, 5.0)
 BALL_DISTRACTOR_HALF_FOV_DEG = 45.0
 # "Ignore" balls (phase BS_IGNORE, see ball_stop_cycle in mdp/events.py):
-# from curriculum stage 4 on (BALL_STAGE_PARAMS), a share of the balls lies
+# from curriculum stage 2 on (BALL_STAGE_PARAMS), a share of the balls lies
 # anywhere in front of the robot and rolls away from it or across, never
 # toward it or its start line, and the robot should stand still: the idle
 # rewards (bs_idle_still, bs_idle_displacement) apply, all ball-stop rewards
@@ -151,7 +151,7 @@ BALL_DISTRACTOR_HALF_FOV_DEG = 45.0
 # - launch speed BALL_IGNORE_SPEED_RANGE m/s.
 # The critic gets the ignore flag (ball_stop_ignore); the actor has to tell
 # from the ball's motion. Not counted for the aim curriculum.
-BALL_IGNORE_PROB = 0.05  # stage 4 only, 0 before
+BALL_IGNORE_PROB = 0.03  # from stage 2 on, 0 before
 BALL_IGNORE_SPAWN_DIST_RANGE = (0.8, 4.0)
 BALL_IGNORE_SPAWN_BEARING_DEG = 90.0  # in front of the robot (camera looks forward)
 BALL_IGNORE_EDGE_PROB = 0.5
@@ -183,19 +183,20 @@ BALL_LOFT_SPEED_SCALE_RANGE = (1.2, 1.5)
 BALL_STAGE_PARAMS = {
   0: {"reset_ball": {"spawn_bearing_deg": BALL_BEARING_DEG_STAGES[0]}},
   1: {"reset_ball": {"spawn_bearing_deg": BALL_BEARING_DEG_STAGES[1]}},
-  2: {"reset_ball": {"spawn_bearing_deg": BALL_BEARING_DEG_STAGES[2]}},
+  # From stage 2 on (the stage params add up): BALL_IGNORE_PROB "ignore" balls.
+  2: {
+    "reset_ball": {
+      "spawn_bearing_deg": BALL_BEARING_DEG_STAGES[2],
+      "ignore_prob": BALL_IGNORE_PROB,
+    },
+  },
   3: {
     "reset_ball": {"far_prob": BALL_FAR_PROB, "spawn_bearing_deg": BALL_BEARING_DEG_STAGES[3]},
     "ball_stop_cycle": {"loft_prob": BALL_LOFT_PROB},
   },
-  # Stage 4: like stage 3 (aim bound 1.2 m, far / lofted balls), balls from
-  # up to 60 deg, plus BALL_IGNORE_PROB "ignore" balls.
-  4: {
-    "reset_ball": {
-      "spawn_bearing_deg": BALL_BEARING_DEG_STAGES[4],
-      "ignore_prob": BALL_IGNORE_PROB,
-    },
-  },
+  # Stage 4: like stage 3 (aim bound 1.2 m, far / lofted balls, ignore
+  # balls), balls from up to 60 deg.
+  4: {"reset_ball": {"spawn_bearing_deg": BALL_BEARING_DEG_STAGES[4]}},
 }
 # Ball friction: kick-env ranges (log-uniform), but a share of the balls
 # (BALL_LOW_FRICTION_PROB) gets a range BALL_LOW_FRICTION_FACTOR times lower
@@ -589,16 +590,17 @@ def piplus_amp_ball_stop_env_cfg(
       ),
     },
   )
-  # Feet too far apart: relu(d - 0.45 m)^2, d = horizontal ankle distance.
-  # 0.45 m ~ p99 of the AMP reference clips (BallStop2: p50 0.26, max 0.52)
-  # and above p90 of the stage4_cl06 policy while the ball comes (0.40);
-  # that policy reached 0.69 m (wide sideways splits). Small: -0.2 per
-  # second at 0.60 m, -0.6 at 0.69 m.
+  # Feet too far apart: relu(d - 0.42 m), d = horizontal ankle distance,
+  # linear (the squared version, -10 above 0.45 m, was too weak: ~-0.0005
+  # per episode, no effect in eval_ball_stop). AMP reference clips
+  # (BallStop2): p50 0.26, p99 0.47, max 0.52; the stage4_cl06 policy
+  # reached 0.69 m (wide sideways splits). -2.6 per second at 0.55 m,
+  # -4.6 at 0.65 m.
   cfg.rewards["bs_feet_spread"] = RewardTermCfg(
     func=amp_mdp.ball_stop_feet_spread,
-    weight=-10.0,
+    weight=-20.0,
     params={
-      "max_dist": 0.45,
+      "max_dist": 0.42,
       "robot_cfg": SceneEntityCfg(
         "robot", body_names=("l_ankle_roll_link", "r_ankle_roll_link")
       ),
@@ -643,7 +645,7 @@ def piplus_amp_ball_stop_env_cfg(
       "distractor_duration_range_s": BALL_DISTRACTOR_DURATION_RANGE_S,
       "distractor_dist_range": BALL_DISTRACTOR_DIST_RANGE,
       "distractor_half_fov_deg": BALL_DISTRACTOR_HALF_FOV_DEG,
-      "ignore_prob": 0.0,  # set by the ball_aim_std curriculum (stage 4)
+      "ignore_prob": 0.0,  # set by the ball_aim_std curriculum (stage 2 on)
       "ignore_spawn_dist_range": BALL_IGNORE_SPAWN_DIST_RANGE,
       "ignore_spawn_bearing_deg": BALL_IGNORE_SPAWN_BEARING_DEG,
     },
