@@ -38,7 +38,8 @@ class RolloutStorage:
             self.action_sigma = None
             self.hidden_states = None
             self.rnd_state = None
-            # self.gt = None
+            # Privileged targets of the auxiliary head (optional).
+            self.aux_targets = None
         def clear(self):
             self.__init__()
 
@@ -52,6 +53,7 @@ class RolloutStorage:
         actions_shape,
         rnd_state_shape=None,
         device="cpu",
+        aux_target_shape=None,
     ):
         # store inputs
         self.training_type = training_type
@@ -92,6 +94,16 @@ class RolloutStorage:
         if rnd_state_shape is not None:
             self.rnd_state = torch.zeros(num_transitions_per_env, num_envs, *rnd_state_shape, device=self.device)
 
+        # For the auxiliary head: one raw aux observation per transition.
+        self.aux_target_shape = aux_target_shape
+        if aux_target_shape is not None:
+            self.aux_targets = torch.zeros(num_transitions_per_env, num_envs, *aux_target_shape, device=self.device)
+        else:
+            self.aux_targets = None
+        # Flat sample indices of the last mini-batch from mini_batch_generator.
+        # The aux loss uses them to get the aux targets of the same samples.
+        self.last_batch_idx = None
+
         # For RNN networks
         self.saved_hidden_states_a = None
         self.saved_hidden_states_c = None
@@ -126,6 +138,10 @@ class RolloutStorage:
         # For RND
         if self.rnd_state_shape is not None:
             self.rnd_state[self.step].copy_(transition.rnd_state)
+
+        # For the auxiliary head
+        if self.aux_targets is not None:
+            self.aux_targets[self.step].copy_(transition.aux_targets)
 
         # For RNN networks
         self._save_hidden_states(transition.hidden_states)
@@ -249,6 +265,7 @@ class RolloutStorage:
                 else:
                     rnd_state_batch = None
 
+                self.last_batch_idx = batch_idx
                 # yield the mini-batch
                 yield obs_batch, privileged_observations_batch, actions_batch, target_values_batch, advantages_batch, returns_batch, old_actions_log_prob_batch, old_mu_batch, old_sigma_batch, (
                     None,

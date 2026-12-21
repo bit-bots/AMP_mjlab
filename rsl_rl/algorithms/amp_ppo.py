@@ -25,6 +25,7 @@ import torch.nn as nn
 import torch.optim as optim
 
 from rsl_rl.modules import ActorCritic
+from rsl_rl.modules.aux_head import AuxStateHead, actor_feature_dim, actor_features
 from rsl_rl.modules.rnd import RandomNetworkDistillation
 from rsl_rl.storage import ReplayBuffer, RolloutStorage
 from rsl_rl.utils import string_to_callable
@@ -65,6 +66,12 @@ class AMPPPO:
         symmetry_cfg: dict | None = None,
         # Skip a mini-batch if a loss is larger than this value (None: no limit)
         skip_batch_loss_threshold: float | None = None,
+        # Auxiliary state head (training only). The head is off if the
+        # coefficient is 0 or if the env has no aux observation group.
+        aux_loss_coef: float = 0.0,
+        aux_obs_group: str = "aux",
+        # (term name, dim) of the aux observation group. The runner fills it in.
+        aux_term_dims: list | None = None,
         # Distributed training parameters
         multi_gpu_cfg: dict | None = None,
         share_cnn_encoders=False,
@@ -131,6 +138,18 @@ class AMPPPO:
             {"params": self.discriminator.trunk.parameters(), "weight_decay": 10e-4, "name": "amp_trunk"},
             {"params": self.discriminator.amp_linear.parameters(), "weight_decay": 10e-2, "name": "amp_head"},
         ]
+        # Auxiliary state head: a separate module, not part of self.policy, so
+        # that the deployed policy does not contain it. Its parameters are the
+        # last optimizer group ("aux_head"); the runner relies on this order
+        # to load optimizer states of checkpoints with or without the head.
+        self.aux_loss_coef = float(aux_loss_coef)
+        self.aux_obs_group = aux_obs_group
+        self.aux_head: AuxStateHead | None = None
+        if self.aux_loss_coef > 0.0 and aux_term_dims:
+            if self.policy.is_recurrent:
+                raise ValueError("The auxiliary state head supports only feed-forward policies.")
+            self.aux_head = AuxStateHead(actor_feature_dim(self.policy), aux_term_dims).to(self.device)
+            params.append({"params": self.aux_head.parameters(), "name": "aux_head"})
         self.optimizer = optim.Adam(params, lr=learning_rate)
         # Create rollout storage
         self.storage: RolloutStorage = None  # type: ignore
@@ -160,6 +179,14 @@ class AMPPPO:
                 f" mirror_loss_huber_delta={self.symmetry.get('mirror_loss_huber_delta')}"
             )
         print(f"[AMPPPO] skip_batch_loss_threshold={self.skip_batch_loss_threshold}")
+        if self.aux_head is not None:
+            print(
+                f"[AMPPPO] aux head on: coef={self.aux_loss_coef}, group='{self.aux_obs_group}',"
+                f" targets={[(n, e - s) for n, s, e in self.aux_head.target_terms]},"
+                f" masks={self.aux_head.term_mask_col}"
+            )
+        else:
+            print(f"[AMPPPO] aux head off (aux_loss_coef={self.aux_loss_coef})")
         # Diagnostic values of the last update. The runner logs them as "Diag/<key>".
         self.diag_stats: dict[str, float] = {}
 
@@ -181,9 +208,10 @@ class AMPPPO:
             actions_shape,
             rnd_state_shape,
             self.device,
+            aux_target_shape=[self.aux_head.input_dim] if self.aux_head is not None else None,
         )
 
-    def act(self, obs, critic_obs, amp_obs):
+    def act(self, obs, critic_obs, amp_obs, aux_obs=None):
         if self.policy.is_recurrent:
             self.transition.hidden_states = self.policy.get_hidden_states()
         # compute the actions and values
@@ -196,6 +224,11 @@ class AMPPPO:
         self.transition.observations = obs
         self.transition.privileged_observations = critic_obs
         self.amp_transition.observations = amp_obs
+        # Ground truth of the same time step as obs (aux head targets).
+        if self.aux_head is not None:
+            if aux_obs is None:
+                raise ValueError("The aux head is on, but act() got no aux observation.")
+            self.transition.aux_targets = aux_obs
         return self.transition.actions
 
     def process_env_step(self, rewards, dones, infos, amp_obs):
@@ -254,6 +287,13 @@ class AMPPPO:
             mean_symmetry_loss = 0
         else:
             mean_symmetry_loss = None
+        # -- Auxiliary head loss (total and per target term)
+        mean_aux_losses: dict[str, float] | None = None
+        if self.aux_head is not None:
+            mean_aux_losses = {"aux": 0.0, **{f"aux_{n}": 0.0 for n, _, _ in self.aux_head.target_terms}}
+            # Update the running target statistics with this rollout first.
+            self.aux_head.update_normalization(self.storage.aux_targets)
+            aux_targets_flat = self.storage.aux_targets.flatten(0, 1)
         skipped_non_finite_batches = 0
         skipped_loss_threshold_batches = 0
         # Mini-batches with a non-finite total loss (after the mirror loss) that
@@ -435,6 +475,17 @@ class AMPPPO:
                 self._update_diag_max(diag_max, diag_batch)
                 continue
 
+            # Auxiliary head loss. Only the original (not mirrored) samples are
+            # used: their targets are the simulator state of the same step. The
+            # mirrored half has no matching targets, so it is not used.
+            # The features come from a second pass through the actor trunk;
+            # the gradient flows into the trunk.
+            if self.aux_head is not None:
+                aux_batch = aux_targets_flat[self.storage.last_batch_idx]
+                features = actor_features(self.policy, obs_batch[:original_batch_size])
+                aux_loss, aux_parts = self.aux_head.loss(features, aux_batch)
+                loss = loss + self.aux_loss_coef * aux_loss
+
             # Symmetry loss
             if self.symmetry:
                 # obtain the symmetric actions
@@ -533,7 +584,10 @@ class AMPPPO:
 
             # Apply the gradients
             # -- For PPO
-            nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
+            clip_params = list(self.policy.parameters())
+            if self.aux_head is not None:
+                clip_params += list(self.aux_head.parameters())
+            nn.utils.clip_grad_norm_(clip_params, self.max_grad_norm)
             self.optimizer.step()
 
             # Keep policy noise above configured floor to avoid invalid Normal std.
@@ -582,6 +636,11 @@ class AMPPPO:
             # -- Symmetry loss
             if mean_symmetry_loss is not None:
                 mean_symmetry_loss += symmetry_loss.item()
+            # -- Auxiliary head loss
+            if mean_aux_losses is not None:
+                mean_aux_losses["aux"] += aux_loss.item()
+                for name, value in aux_parts.items():
+                    mean_aux_losses[f"aux_{name}"] += value.item()
 
         # -- For PPO
         num_updates = max(effective_updates, 1)
@@ -617,6 +676,9 @@ class AMPPPO:
             loss_dict["rnd"] = mean_rnd_loss
         if self.symmetry:
             loss_dict["symmetry"] = mean_symmetry_loss
+        if mean_aux_losses is not None:
+            for key, value in mean_aux_losses.items():
+                loss_dict[key] = value / num_updates
 
         self.diag_stats = dict(diag_max)
         self.diag_stats["applied_non_finite_loss_batches"] = float(applied_non_finite_loss_batches)
@@ -642,12 +704,16 @@ class AMPPPO:
         model_params = [self.policy.state_dict()]
         if self.rnd:
             model_params.append(self.rnd.predictor.state_dict())
+        if self.aux_head is not None:
+            model_params.append(self.aux_head.state_dict())
         # broadcast the model parameters
         torch.distributed.broadcast_object_list(model_params, src=0)
         # load the model parameters on all GPUs from source GPU
         self.policy.load_state_dict(model_params[0])
         if self.rnd:
             self.rnd.predictor.load_state_dict(model_params[1])
+        if self.aux_head is not None:
+            self.aux_head.load_state_dict(model_params[-1])
 
     def get_policy(self):
         """Return the policy module."""
@@ -723,6 +789,8 @@ class AMPPPO:
         grads = [param.grad.view(-1) for param in self.policy.parameters() if param.grad is not None]
         if self.rnd:
             grads += [param.grad.view(-1) for param in self.rnd.parameters() if param.grad is not None]
+        if self.aux_head is not None:
+            grads += [param.grad.view(-1) for param in self.aux_head.parameters() if param.grad is not None]
         all_grads = torch.cat(grads)
 
         # Average the gradients across all GPUs
@@ -733,6 +801,8 @@ class AMPPPO:
         all_params = self.policy.parameters()
         if self.rnd:
             all_params = chain(all_params, self.rnd.parameters())
+        if self.aux_head is not None:
+            all_params = chain(all_params, self.aux_head.parameters())
 
         # Update the gradients for all parameters with the reduced gradients
         offset = 0
