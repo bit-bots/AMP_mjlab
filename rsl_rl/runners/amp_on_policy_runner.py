@@ -164,6 +164,15 @@ class AmpOnPolicyRunner:
             # this is used by the symmetry function for handling different observation terms
             alg_kwargs["symmetry_cfg"] = {**alg_kwargs["symmetry_cfg"], "_env": env}
 
+        # Auxiliary state head (training only): give the term layout of the aux
+        # observation group to the algorithm. No group or coefficient 0: no head.
+        self.aux_obs_group = alg_kwargs.get("aux_obs_group", "aux")
+        if alg_kwargs.get("aux_loss_coef", 0.0) > 0.0:
+            if self.aux_obs_group in extras["observations"]:
+                alg_kwargs["aux_term_dims"] = self._aux_term_dims(self.aux_obs_group)
+            else:
+                print(f"[AMPPPO] aux_loss_coef > 0, but the env has no '{self.aux_obs_group}' group: aux head off.")
+
         # init amp loader
         # Resolve all body names from the environment's robot entity
         robot_entity = self.env.unwrapped.scene["robot"]
@@ -304,6 +313,8 @@ class AmpOnPolicyRunner:
         privileged_obs = extras["observations"].get(self.privileged_obs_type, obs)
         amp_obs = extras["observations"]["amp"]
         obs, privileged_obs, amp_obs = obs.to(self.device), privileged_obs.to(self.device), amp_obs.to(self.device)
+        use_aux = self.alg.aux_head is not None
+        aux_obs = extras["observations"][self.aux_obs_group].to(self.device) if use_aux else None
         self.train_mode()  # switch to train mode (for dropout for example)
 
         # Book keeping
@@ -338,10 +349,12 @@ class AmpOnPolicyRunner:
                     # Sample actions
                     if self.obs_diag is not None:
                         self.obs_diag.push_act_input(obs)
-                    actions = self.alg.act(obs, privileged_obs, amp_obs)
+                    actions = self.alg.act(obs, privileged_obs, amp_obs, aux_obs)
                     # Step the environment
                     obs, rewards, dones, infos = _unpack_step(*self.env.step(actions.to(self.env.device)))
                     next_amp_obs = infos["observations"]["amp"]
+                    if use_aux:
+                        aux_obs = infos["observations"][self.aux_obs_group].to(self.device)
                     # Move to device
                     obs, rewards, dones, next_amp_obs = (
                         obs.to(self.device),
@@ -590,6 +603,9 @@ class AmpOnPolicyRunner:
             "iter": self.current_learning_iteration,
             "infos": infos,
         }
+        # -- Save the auxiliary head (training only, not part of model_state_dict)
+        if self.alg.aux_head is not None:
+            saved_dict["aux_head_state_dict"] = self.alg.aux_head.state_dict()
         # -- Save RND model if used
         if self.alg.rnd:
             saved_dict["rnd_state_dict"] = self.alg.rnd.state_dict()
@@ -631,6 +647,22 @@ class AmpOnPolicyRunner:
         else:
             raise KeyError(f"Checkpoint has no recognized model keys. Found: {list(loaded_dict.keys())}")
 
+        # -- Load the auxiliary head (training only). A checkpoint without the
+        # head, or with a head of another layout, keeps the fresh head.
+        aux_loaded = False
+        if self.alg.aux_head is not None:
+            aux_sd = loaded_dict.get("aux_head_state_dict")
+            if aux_sd is None:
+                print("[AMPPPO] checkpoint has no aux head: the aux head starts fresh.")
+            else:
+                try:
+                    self.alg.aux_head.load_state_dict(aux_sd)
+                    aux_loaded = True
+                except RuntimeError as exc:
+                    print(f"[AMPPPO] aux head of the checkpoint does not match, it starts fresh: {exc}")
+        elif "aux_head_state_dict" in loaded_dict:
+            print("[AMPPPO] checkpoint has an aux head, but the aux head is off: it is not used.")
+
         # -- Load discriminator if present
         if "discriminator_state_dict" in loaded_dict:
             self.alg.discriminator.load_state_dict(loaded_dict["discriminator_state_dict"])
@@ -654,7 +686,9 @@ class AmpOnPolicyRunner:
         # -- load optimizer if used
         if load_optimizer and resumed_training:
             # -- algorithm optimizer
-            self.alg.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
+            self.alg.optimizer.load_state_dict(
+                self._match_aux_optimizer_state(loaded_dict["optimizer_state_dict"], aux_loaded)
+            )
             # -- RND optimizer if used
             if self.alg.rnd:
                 self.alg.rnd_optimizer.load_state_dict(loaded_dict["rnd_optimizer_state_dict"])
@@ -662,6 +696,48 @@ class AmpOnPolicyRunner:
         if resumed_training:
             self.current_learning_iteration = loaded_dict["iter"]
         return loaded_dict["infos"]
+
+    def _aux_term_dims(self, group: str) -> list[tuple[str, int]]:
+        """(term name, flat dim) of an observation group of the env."""
+        om = self.env.unwrapped.observation_manager
+        dims = []
+        for name, shape in zip(om.active_terms[group], om.group_obs_term_dim[group]):
+            flat = 1
+            for d in shape:
+                flat *= int(d)
+            dims.append((name, flat))
+        return dims
+
+    def _match_aux_optimizer_state(self, opt_sd: dict, aux_loaded: bool) -> dict:
+        """Adapt a saved optimizer state to the parameter groups of this run.
+
+        The aux head group ("aux_head") is always the last group. A checkpoint
+        without the head gets the fresh state of the head group of this run.
+        A checkpoint with the head, loaded with the head off, loses its head
+        group. A head that did not load (other layout) also starts with a
+        fresh optimizer state.
+        """
+        cur_sd = self.alg.optimizer.state_dict()
+        saved_groups = opt_sd["param_groups"]
+        cur_groups = cur_sd["param_groups"]
+        saved_has_aux = len(saved_groups) > 0 and saved_groups[-1].get("name") == "aux_head"
+        cur_has_aux = len(cur_groups) > 0 and cur_groups[-1].get("name") == "aux_head"
+        if saved_has_aux == cur_has_aux and (aux_loaded or not cur_has_aux):
+            return opt_sd
+        base_groups = saved_groups[:-1] if saved_has_aux else saved_groups
+        state = dict(opt_sd["state"])
+        if saved_has_aux:
+            for pid in saved_groups[-1]["params"]:
+                state.pop(pid, None)
+        groups = [dict(g) for g in base_groups]
+        if cur_has_aux:
+            # Parameter ids of the head group: after the ids of the other groups.
+            next_id = sum(len(g["params"]) for g in groups)
+            aux_group = dict(cur_groups[-1])
+            aux_group["params"] = list(range(next_id, next_id + len(cur_groups[-1]["params"])))
+            groups.append(aux_group)
+        print("[AMPPPO] optimizer state adapted to the aux head group of this run.")
+        return {"state": state, "param_groups": groups}
 
     def get_inference_policy(self, device=None):
         self.eval_mode()  # switch to evaluation mode (dropout for example)

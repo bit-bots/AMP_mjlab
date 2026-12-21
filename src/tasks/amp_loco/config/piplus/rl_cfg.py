@@ -8,6 +8,14 @@ from mjlab.rl import RslRlModelCfg, RslRlPpoAlgorithmCfg
 
 from src.tasks.amp_loco.config.g1.rl_cfg import RslRlAmpRunnerCfg
 from src.tasks.amp_loco.config.piplus.env_cfgs import AMP_BODY_NAMES, ANCHOR_NAME
+from src.tasks.amp_loco.config.piplus.kick_env_cfg import AUX_OBS_GROUP
+
+# Coefficient of the auxiliary state head loss of the kick tasks. The loss is
+# the mean of the per-term MSEs on normalized targets (about 1 at the start,
+# lower later). 0.1 keeps its gradient on the actor trunk below the mirror
+# loss (coefficient 1.0) and does not hide the PPO surrogate gradient. Another
+# implementation reported that an aux loss helps; it did not give a value.
+KICK_AUX_LOSS_COEF = 0.1
 
 _MOTION_DATA_DIR = os.path.join(
   os.path.dirname(os.path.abspath(__file__)),
@@ -67,7 +75,51 @@ def piplus_amp_ppo_runner_cfg() -> RslRlAmpRunnerCfg:
   )
 
 
-def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpRunnerCfg:
+@dataclass
+class RslRlSymmetryCfg:
+  """Symmetry settings that rsl_rl PPO/AMPPPO read from ``symmetry_cfg``.
+
+  The mirror loss weight is 0.0 by default. Set it explicitly.
+  """
+
+  use_data_augmentation: bool = False
+  use_mirror_loss: bool = False
+  mirror_loss_coeff: float = 0.0
+  data_augmentation_func: str = ""
+  # None: the mirror loss is the MSE. A float: the mirror loss is the Huber
+  # loss with this delta on each element (bounded gradient).
+  mirror_loss_huber_delta: float | None = None
+  # None: the mirror loss stays on. An int: the runner switches it off from this
+  # iteration on. The data augmentation (mirrored samples) stays on.
+  mirror_loss_off_iteration: int | None = None
+
+
+@dataclass
+class RslRlAmpPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
+  """PPO algorithm cfg with the rsl_rl symmetry option (mjlab has no field)."""
+
+  symmetry_cfg: RslRlSymmetryCfg | None = None
+  # None: no limit. A float: AMPPPO skips a mini-batch if its total loss,
+  # value loss or mirror loss is larger than this value or not finite.
+  skip_batch_loss_threshold: float | None = None
+  # Auxiliary state head (training only, see rsl_rl/modules/aux_head.py): a
+  # linear head on the last hidden layer of the actor predicts the privileged
+  # targets of the observation group aux_obs_group. Its loss (MSE on
+  # normalized targets) times this coefficient goes into the PPO loss.
+  # 0.0 switches the head and its loss off.
+  aux_loss_coef: float = 0.0
+  aux_obs_group: str = "aux"
+
+
+@dataclass
+class RslRlAmpSymmetricRunnerCfg(RslRlAmpRunnerCfg):
+  """AMP runner cfg with the extended AMPPPO algorithm cfg (symmetry, loss
+  skip, aux head). The kick tasks use it also without symmetry."""
+
+  algorithm: RslRlAmpPpoAlgorithmCfg = field(default_factory=RslRlAmpPpoAlgorithmCfg)
+
+
+def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpSymmetricRunnerCfg:
   """Kick task variant: AMP discriminator trains on the Kick clips + one run
   trajectory (``KickAndRun/``, symlinks into ``Kick/`` and ``WalkandRun/`` --
   see src/assets/motions/piplus/amp/KickAndRun/).
@@ -112,8 +164,15 @@ def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpRunnerCfg:
     base.actor,
     distribution_cfg={**base.actor.distribution_cfg, "init_std": 2.0},
   )
+  algorithm = RslRlAmpPpoAlgorithmCfg(
+    **dataclasses.asdict(base.algorithm),
+    aux_loss_coef=KICK_AUX_LOSS_COEF,
+    aux_obs_group=AUX_OBS_GROUP,
+  )
+  fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
+  fields["algorithm"] = algorithm
   return dataclasses.replace(
-    base,
+    RslRlAmpSymmetricRunnerCfg(**fields),
     actor=kick_actor,
     experiment_name="piplus_amp_kick",
     wandb_project="piplus_amp_kick",
@@ -125,40 +184,6 @@ def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpRunnerCfg:
   )
 
 
-@dataclass
-class RslRlSymmetryCfg:
-  """Symmetry settings that rsl_rl PPO/AMPPPO read from ``symmetry_cfg``.
-
-  The mirror loss weight is 0.0 by default. Set it explicitly.
-  """
-
-  use_data_augmentation: bool = False
-  use_mirror_loss: bool = False
-  mirror_loss_coeff: float = 0.0
-  data_augmentation_func: str = ""
-  # None: the mirror loss is the MSE. A float: the mirror loss is the Huber
-  # loss with this delta on each element (bounded gradient).
-  mirror_loss_huber_delta: float | None = None
-  # None: the mirror loss stays on. An int: the runner switches it off from this
-  # iteration on. The data augmentation (mirrored samples) stays on.
-  mirror_loss_off_iteration: int | None = None
-
-
-@dataclass
-class RslRlAmpPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
-  """PPO algorithm cfg with the rsl_rl symmetry option (mjlab has no field)."""
-
-  symmetry_cfg: RslRlSymmetryCfg | None = None
-  # None: no limit. A float: AMPPPO skips a mini-batch if its total loss,
-  # value loss or mirror loss is larger than this value or not finite.
-  skip_batch_loss_threshold: float | None = None
-
-
-@dataclass
-class RslRlAmpSymmetricRunnerCfg(RslRlAmpRunnerCfg):
-  algorithm: RslRlAmpPpoAlgorithmCfg = field(default_factory=RslRlAmpPpoAlgorithmCfg)
-
-
 def piplus_amp_kick_ppo_symmetric_runner_cfg() -> RslRlAmpSymmetricRunnerCfg:
   """Kick runner with left/right symmetry in PPO (as the piplus_amp_mjlab
   "Flat-Amp-DA" task): mirrored samples go into each PPO mini-batch, and the
@@ -167,8 +192,8 @@ def piplus_amp_kick_ppo_symmetric_runner_cfg() -> RslRlAmpSymmetricRunnerCfg:
   AMP reference data (KickAndRun/) already has a mirrored copy of each clip.
   """
   base = piplus_amp_kick_ppo_runner_cfg()
-  algorithm = RslRlAmpPpoAlgorithmCfg(
-    **dataclasses.asdict(base.algorithm),
+  algorithm = dataclasses.replace(
+    base.algorithm,
     symmetry_cfg=RslRlSymmetryCfg(
       use_data_augmentation=True,
       use_mirror_loss=True,

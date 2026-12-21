@@ -39,7 +39,7 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr
 from mjlab.managers.curriculum_manager import CurriculumTermCfg
 from mjlab.managers.event_manager import EventTermCfg
-from mjlab.managers.observation_manager import ObservationTermCfg
+from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
@@ -256,6 +256,18 @@ BALL_MISS_MARGIN = 1.0
 # new (possibly static and near) ball, so the robot could learn to let shot
 # balls pass.
 BALL_MISS_PENALTY_WEIGHT = -500.0
+
+# --- Privileged targets of the auxiliary head (training only) --------------
+# Observation group that the policy never sees. AMPPPO reads it as the
+# targets of the auxiliary state head (see rsl_rl/modules/aux_head.py).
+AUX_OBS_GROUP = "aux"
+# Look-ahead time (s) of the extrapolated ball position target.
+AUX_BALL_HORIZON_S = 0.3
+# The ball targets are masked out if the ball is farther than this (m) from
+# the torso, or if the ball spawned less than AUX_BALL_MIN_LIFE_STEPS steps
+# ago (the delayed actor observation can still show the old ball).
+AUX_BALL_MAX_DIST_M = 6.0
+AUX_BALL_MIN_LIFE_STEPS = BALL_OBS_MAX_LAG_STEPS + 1
 
 
 def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
@@ -506,6 +518,45 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     # sequence of already-unit-norm vectors just returns an older valid one,
     # so this doesn't reintroduce the norm-corruption issue noise did.
     delay_max_lag=BALL_OBS_MAX_LAG_STEPS,
+  )
+
+  # --- Privileged targets of the auxiliary state head (training only) ------
+  # The policy and the critic do not see this group. AMPPPO uses it as the
+  # regression target of a head on the last hidden layer of the actor (see
+  # rsl_rl/modules/aux_head.py). No noise, no delay, no history: the targets
+  # are the true present state. The term "ball_valid" masks the terms with the
+  # prefix "ball_" (naming rule of AuxStateHead). All vectors are polar
+  # vectors in the torso (ball terms) or IMU (base velocity) frame.
+  _ball = SceneEntityCfg(BALL_NAME)
+  _anchor = SceneEntityCfg("robot", body_names=(ANCHOR_NAME,))
+  cfg.observations[AUX_OBS_GROUP] = ObservationGroupCfg(
+    terms={
+      "ball_pos_b": ObservationTermCfg(
+        func=amp_mdp.aux_ball_pos_b,
+        params={"object_cfg": _ball, "anchor_cfg": _anchor, "horizon_s": 0.0},
+      ),
+      "ball_pos_future_b": ObservationTermCfg(
+        func=amp_mdp.aux_ball_pos_b,
+        params={"object_cfg": _ball, "anchor_cfg": _anchor, "horizon_s": AUX_BALL_HORIZON_S},
+      ),
+      "ball_lin_vel_b": ObservationTermCfg(
+        func=amp_mdp.object_lin_vel_b,
+        params={"object_cfg": _ball, "anchor_cfg": _anchor},
+      ),
+      # A copy of the critic term (base-frame velocimeter, no noise).
+      "base_lin_vel": copy.deepcopy(cfg.observations["critic"].terms["base_lin_vel"]),
+      "ball_valid": ObservationTermCfg(
+        func=amp_mdp.aux_ball_valid,
+        params={
+          "object_cfg": _ball,
+          "anchor_cfg": _anchor,
+          "max_dist": AUX_BALL_MAX_DIST_M,
+          "min_life_steps": AUX_BALL_MIN_LIFE_STEPS,
+        },
+      ),
+    },
+    concatenate_terms=True,
+    enable_corruption=False,
   )
 
   # --- Drop velocity-tracking rewards; add ball-approach + kick rewards ----

@@ -282,6 +282,55 @@ def object_lin_vel_b(
     return vel_b.clamp(-OBJECT_VEL_CLIP_MS, OBJECT_VEL_CLIP_MS)
 
 
+def aux_ball_pos_b(
+    env: ManagerBasedRlEnv,
+    object_cfg: SceneEntityCfg,
+    anchor_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=()),
+    horizon_s: float = 0.0,
+) -> torch.Tensor:
+    """Privileged target for the auxiliary head (training only, the policy does
+    not see it): true ball position in the PRESENT anchor frame, extrapolated
+    ``horizon_s`` seconds ahead with the present ball velocity (straight line,
+    no friction, no gravity). ``horizon_s=0`` gives the present position.
+    Clipped to +-OBJECT_POS_CLIP_M per axis."""
+    anchor: Entity = env.scene[anchor_cfg.name]
+    obj: Entity = env.scene[object_cfg.name]
+    anchor_pos_w = anchor.data.body_link_pos_w[:, anchor_cfg.body_ids[0]]
+    anchor_quat_w = anchor.data.body_link_quat_w[:, anchor_cfg.body_ids[0]]
+    target_w = obj.data.root_link_pos_w + horizon_s * obj.data.root_link_lin_vel_w
+    pos_b = quat_apply_inverse(anchor_quat_w, target_w - anchor_pos_w)
+    return pos_b.clamp(-OBJECT_POS_CLIP_M, OBJECT_POS_CLIP_M)
+
+
+def aux_ball_valid(
+    env: ManagerBasedRlEnv,
+    object_cfg: SceneEntityCfg,
+    anchor_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=()),
+    max_dist: float = 6.0,
+    min_life_steps: int = 0,
+) -> torch.Tensor:
+    """Mask (N, 1) for the ball targets of the auxiliary head: 1 if the ball
+    target is valid, else 0.
+
+    A ball target is not valid if the scene has no ball, if the ball is more
+    than ``max_dist`` meters (xy) from the anchor (the bounded actor
+    observation holds little information there), or if the ball spawned less
+    than ``min_life_steps`` control steps ago (``env.ball_life_steps``). In
+    that time the delayed actor observation can still show the old ball.
+    """
+    if object_cfg.name not in env.scene.entities:
+        return torch.zeros((env.num_envs, 1), device=env.device)
+    anchor: Entity = env.scene[anchor_cfg.name]
+    obj: Entity = env.scene[object_cfg.name]
+    anchor_xy = anchor.data.body_link_pos_w[:, anchor_cfg.body_ids[0], :2]
+    dist = torch.norm(obj.data.root_link_pos_w[:, :2] - anchor_xy, dim=-1)
+    valid = dist < max_dist
+    life_steps = getattr(env, "ball_life_steps", None)
+    if life_steps is not None:
+        valid = valid & (life_steps >= min_life_steps)
+    return valid.float().unsqueeze(-1)
+
+
 def kick_dir_heading_b(
     env: ManagerBasedRlEnv,
     robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
