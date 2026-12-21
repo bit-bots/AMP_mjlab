@@ -293,6 +293,17 @@ def select_kick_foot_is_left(
   return torch.where(in_band, by_position, by_angle)
 
 
+def ball_missed_penalty(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """1 in the step after a ball that was shot at the robot passed it
+  untouched (``env.ball_missed``, set by ``kick_contact_cycle``), else 0.
+  Use a negative weight. The value is given once per miss, so the weight is
+  large (the reward manager multiplies by the step time)."""
+  missed = getattr(env, "ball_missed", None)
+  if missed is None:
+    return torch.zeros(env.num_envs, device=env.device)
+  return missed.float()
+
+
 def _adaptive_foot_offset_b(
   env: ManagerBasedRlEnv,
   robot: Entity,

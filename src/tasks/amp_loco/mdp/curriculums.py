@@ -104,6 +104,42 @@ def anneal_reward_param_linear(
   return torch.tensor(value)
 
 
+def linear_schedule(
+  step: int, start_step: int, end_step: int, start_value: float, end_value: float
+) -> float:
+  """Value of a linear ramp: ``start_value`` up to ``start_step``,
+  ``end_value`` from ``end_step`` on, linear between the two steps."""
+  span = max(end_step - start_step, 1)
+  frac = min(max((step - start_step) / span, 0.0), 1.0)
+  return start_value + (end_value - start_value) * frac
+
+
+def anneal_event_param_linear(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor,
+  event_names: list[str],
+  param_name: str,
+  start_step: int,
+  end_step: int,
+  start_value: float,
+  end_value: float,
+) -> torch.Tensor:
+  """Set one param of each event term in ``event_names`` to a linear ramp over
+  ``env.common_step_counter`` (see ``linear_schedule``).
+
+  The event manager gives ``term_cfg.params`` to the event function at each
+  call, so the new value applies from the next call on. Used for the share of
+  balls that are shot at the robot (``shot_prob``) and for their speed: the reset event and the
+  respawn in ``kick_contact_cycle`` must use the same value, thus one term
+  writes both.
+  """
+  del env_ids
+  value = linear_schedule(env.common_step_counter, start_step, end_step, start_value, end_value)
+  for name in event_names:
+    env.event_manager.get_term_cfg(name).params[param_name] = value
+  return torch.tensor(value)
+
+
 def disable_termination_at_step(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor,

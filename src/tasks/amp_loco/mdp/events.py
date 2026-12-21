@@ -322,6 +322,70 @@ def _sample_kick_dir(
     return torch.stack([torch.cos(angle), torch.sin(angle)], dim=-1)
 
 
+def _ensure_ball_life_state(env: ManagerBasedRlEnv) -> None:
+    """Create the per-env ball "life" state on ``env`` if it is not there.
+
+    - ``ball_is_shot``: the ball of this life was shot at the robot. Set one
+      time at the spawn. Other code must use this flag and not the
+      instantaneous ball speed to find a shot ball.
+    - ``ball_shot_dir_w``: world xy unit vector of the shot (zero for a static
+      ball).
+    - ``ball_touched``: a foot touched the ball in this life.
+    - ``ball_missed``: transient flag. ``kick_contact_cycle`` sets it in the
+      step in which a shot ball passed the robot untouched.
+    - ``ball_life_steps``: control steps since the last spawn of the ball.
+    """
+    if hasattr(env, "ball_is_shot"):
+        return
+    n, dev = env.num_envs, env.device
+    env.ball_is_shot = torch.zeros(n, dtype=torch.bool, device=dev)
+    env.ball_shot_dir_w = torch.zeros((n, 2), device=dev)
+    env.ball_touched = torch.zeros(n, dtype=torch.bool, device=dev)
+    env.ball_missed = torch.zeros(n, dtype=torch.bool, device=dev)
+    env.ball_life_steps = torch.zeros(n, dtype=torch.long, device=dev)
+
+
+def shot_ball_in_flight(env: ManagerBasedRlEnv, ball: Entity, min_speed: float = 0.3) -> torch.Tensor:
+    """True for an env whose ball was shot at the robot, has no foot touch yet
+    and still rolls faster than ``min_speed`` (m/s)."""
+    if not hasattr(env, "ball_is_shot"):
+        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    speed = torch.norm(ball.data.root_link_lin_vel_w[:, :2], dim=-1)
+    return env.ball_is_shot & ~env.ball_touched & (speed > min_speed)
+
+
+def _ball_roll_model(
+    env: ManagerBasedRlEnv, ball: Entity, env_ids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-env rolling friction ``mu_r``, ball radius and the measured roll
+    distance ratio (see ``_ROLL_DISTANCE_RATIO``) of the ball model."""
+    geom_id = ball.indexing.geom_ids[0]
+    model = env.sim.model
+    world = env_ids % model.geom_friction.shape[0]
+    mu_r = model.geom_friction[world, geom_id, 2].clamp(min=1e-3)
+    radius = model.geom_size[env_ids % model.geom_size.shape[0], geom_id, 0]
+    points = torch.tensor(_ROLL_FRICTION_POINTS, device=env.device)
+    ratios = torch.tensor(_ROLL_DISTANCE_RATIO, device=env.device)
+    # Piecewise-linear interpolation of the measured ratio (clamped at the ends).
+    mu_c = mu_r.clamp(points[0], points[-1])
+    idx = torch.clamp(torch.searchsorted(points, mu_c) - 1, 0, len(points) - 2)
+    frac = (mu_c - points[idx]) / (points[idx + 1] - points[idx])
+    ratio = ratios[idx] + frac * (ratios[idx + 1] - ratios[idx])
+    return mu_r, radius, ratio
+
+
+def _rolling_ball_velocity(
+    direction: torch.Tensor, speed: torch.Tensor, radius: torch.Tensor
+) -> torch.Tensor:
+    """Root velocity (N, 6) of a ball that rolls without slip on flat ground
+    along ``direction`` (N, 2) at ``speed`` (N,): omega = (z_hat x v) / r."""
+    vel = torch.zeros((direction.shape[0], 6), device=direction.device)
+    vel[:, 0:2] = direction * speed.unsqueeze(-1)
+    vel[:, 3] = -direction[:, 1] * speed / radius
+    vel[:, 4] = direction[:, 0] * speed / radius
+    return vel
+
+
 def _place_ball_near_robot(
     env: ManagerBasedRlEnv,
     env_ids: torch.Tensor,
@@ -330,7 +394,29 @@ def _place_ball_near_robot(
     dist_range: tuple[float, float],
     angle_range_deg: float,
     kick_dir_cone_deg: float,
+    shot_prob: float = 0.0,
+    shot_dist_range: tuple[float, float] = (2.5, 5.0),
+    shot_bearing_deg: float = 60.0,
+    shot_arrival_speed_min: float = 0.5,
+    shot_arrival_speed_max: float = 4.0,
+    shot_aim_std: float = 0.4,
+    shot_max_launch_speed: float = 10.0,
 ) -> None:
+    """Spawn a new ball life for ``env_ids``.
+
+    With probability ``shot_prob`` per env the ball is "shot" at the robot:
+    it starts ``shot_dist_range`` meters away, within +/- ``shot_bearing_deg``
+    of the robot heading, and rolls (without slip) to an aim point. The aim
+    point is the robot position plus a 2D Gaussian offset (std
+    ``shot_aim_std``). The launch speed makes the ball arrive at the aim point
+    with a speed uniform in [``shot_arrival_speed_min``,
+    ``shot_arrival_speed_max``] (a curriculum raises the max). The launch speed
+    uses the rolling friction model of ``random_ball_push`` with the env's own
+    friction and radius draw, so that slow balls on a high-friction draw also
+    reach the robot. The launch speed is capped at ``shot_max_launch_speed``.
+    Else the ball is static, as before.
+    """
+    _ensure_ball_life_state(env)
     n = env_ids.shape[0]
     robot_xy = robot.data.root_link_pos_w[env_ids, :2]
     robot_yaw = robot.data.heading_w[env_ids]
@@ -340,6 +426,16 @@ def _place_ball_near_robot(
     # anywhere around the robot, including behind it).
     half = math.radians(angle_range_deg)
     bearing = robot_yaw + sample_uniform(-half, half, (n,), device=env.device)
+
+    is_shot = torch.rand(n, device=env.device) < shot_prob
+    if is_shot.any():
+        shot_dist = sample_uniform(
+            shot_dist_range[0], shot_dist_range[1], (n,), device=env.device
+        )
+        shot_half = math.radians(shot_bearing_deg)
+        shot_bearing = robot_yaw + sample_uniform(-shot_half, shot_half, (n,), device=env.device)
+        dist = torch.where(is_shot, shot_dist, dist)
+        bearing = torch.where(is_shot, shot_bearing, bearing)
     offset = torch.stack([torch.cos(bearing), torch.sin(bearing)], dim=-1) * dist.unsqueeze(-1)
 
     # Ground level is BALL_RADIUS above the robot's own terrain patch
@@ -362,7 +458,35 @@ def _place_ball_near_robot(
     pose[:, 2] = ground_z + BALL_RADIUS + _BALL_SPAWN_HEIGHT_MARGIN
     pose[:, 3] = 1.0  # identity quat (w,x,y,z)
     ball.write_root_link_pose_to_sim(pose, env_ids=env_ids)
-    ball.write_root_link_velocity_to_sim(torch.zeros((n, 6), device=env.device), env_ids=env_ids)
+
+    vel = torch.zeros((n, 6), device=env.device)
+    shot_dir = torch.zeros((n, 2), device=env.device)
+    if is_shot.any():
+        aim_xy = robot_xy + torch.randn((n, 2), device=env.device) * shot_aim_std
+        to_aim = aim_xy - pose[:, 0:2]
+        aim_dist = torch.norm(to_aim, dim=-1).clamp(min=1e-3)
+        direction = to_aim / aim_dist.unsqueeze(-1)
+        arrival = sample_uniform(
+            shot_arrival_speed_min,
+            max(shot_arrival_speed_max, shot_arrival_speed_min),
+            (n,),
+            device=env.device,
+        )
+        # Roll distance model of random_ball_push: d = 0.7 r ratio v^2 / (mu_r g).
+        # The ball loses v^2 at the rate mu_r g / (0.7 r ratio) per meter.
+        mu_r, radius, ratio = _ball_roll_model(env, ball, env_ids)
+        loss_per_m = mu_r * 9.81 / (0.7 * radius * ratio)
+        launch = torch.sqrt(arrival**2 + loss_per_m * aim_dist).clamp(max=shot_max_launch_speed)
+        shot_vel = _rolling_ball_velocity(direction, launch, radius)
+        vel = torch.where(is_shot.unsqueeze(-1), shot_vel, vel)
+        shot_dir = torch.where(is_shot.unsqueeze(-1), direction, shot_dir)
+    ball.write_root_link_velocity_to_sim(vel, env_ids=env_ids)
+
+    # Fresh life state. The shot flag is fixed for the whole life.
+    env.ball_is_shot[env_ids] = is_shot
+    env.ball_shot_dir_w[env_ids] = shot_dir
+    env.ball_touched[env_ids] = False
+    env.ball_life_steps[env_ids] = 0
 
     # Every ball reposition (episode reset or post-kick respawn) starts a fresh
     # "life" for one-shot rewards keyed off the ball, e.g.
@@ -405,10 +529,13 @@ def reset_ball_near_robot(
     dist_range: tuple[float, float] = (0.3, 1.0),
     angle_range_deg: float = 180.0,
     kick_dir_cone_deg: float = 180.0,
+    **shot_params,
 ) -> None:
     """Reset event: spawn the ball around the robot (distance from ``dist_range``,
     bearing within +/- ``angle_range_deg`` of the heading, see
-    ``_place_ball_near_robot``).
+    ``_place_ball_near_robot``). ``shot_params`` (``shot_prob``,
+    ``shot_dist_range``, ...) go to ``_place_ball_near_robot`` and control the
+    balls that are shot at the robot.
 
     Must run AFTER any reset event that repositions the robot (e.g.
     ``reset_from_motion_data``) -- ``EntityData`` documents that write_* calls
@@ -424,7 +551,9 @@ def reset_ball_near_robot(
     env.sim.forward()
     robot: Entity = env.scene[robot_cfg.name]
     ball: Entity = env.scene[ball_cfg.name]
-    _place_ball_near_robot(env, env_ids, robot, ball, dist_range, angle_range_deg, kick_dir_cone_deg)
+    _place_ball_near_robot(
+        env, env_ids, robot, ball, dist_range, angle_range_deg, kick_dir_cone_deg, **shot_params
+    )
     if hasattr(env, "kick_timer"):
         env.kick_timer[env_ids] = 0
     if hasattr(env, "kick_style"):
@@ -458,15 +587,19 @@ def random_ball_push(
     friction does not eat part of the energy. The distance is approximate.
 
     Skipped while the post-kick window runs (``env.kick_timer`` > 0), so a push
-    never disturbs the reward window of a kick.
+    never disturbs the reward window of a kick. Also skipped while a ball that
+    was shot at the robot is still on its way (``shot_ball_in_flight``), so a
+    push does not change the shot.
 
     Curriculum: with ``ramp_iterations=(start, end)`` no push happens before
     iteration ``start``. From there the chance that a due push really happens
     rises linearly to 1 at iteration ``end``. The iteration is
     ``env.common_step_counter / steps_per_iteration``.
     """
+    ball: Entity = env.scene[ball_cfg.name]
     if hasattr(env, "kick_timer"):
         env_ids = env_ids[env.kick_timer[env_ids] == 0]
+    env_ids = env_ids[~shot_ball_in_flight(env, ball)[env_ids]]
     if ramp_iterations is not None:
         start, end = ramp_iterations
         iteration = env.common_step_counter / steps_per_iteration
@@ -475,33 +608,18 @@ def random_ball_push(
     n = env_ids.shape[0]
     if n == 0:
         return
-    ball: Entity = env.scene[ball_cfg.name]
-    geom_id = ball.indexing.geom_ids[0]
-    model = env.sim.model
-    world = env_ids % model.geom_friction.shape[0]
-    mu_r = model.geom_friction[world, geom_id, 2].clamp(min=1e-3)
-    radius = model.geom_size[env_ids % model.geom_size.shape[0], geom_id, 0]
+    mu_r, radius, ratio = _ball_roll_model(env, ball, env_ids)
 
     lo, hi = distance_range
     u = torch.rand(n, device=env.device)
     distance = lo * (hi / lo) ** u
-    points = torch.tensor(_ROLL_FRICTION_POINTS, device=env.device)
-    ratios = torch.tensor(_ROLL_DISTANCE_RATIO, device=env.device)
-    # Piecewise-linear interpolation of the measured ratio (clamped at the ends).
-    mu_c = mu_r.clamp(points[0], points[-1])
-    idx = torch.clamp(torch.searchsorted(points, mu_c) - 1, 0, len(points) - 2)
-    frac = (mu_c - points[idx]) / (points[idx + 1] - points[idx])
-    ratio = ratios[idx] + frac * (ratios[idx + 1] - ratios[idx])
     g = 9.81
     speed = torch.sqrt(distance * mu_r * g / (0.7 * radius * ratio))
 
     heading = torch.rand(n, device=env.device) * (2.0 * math.pi)
     direction = torch.stack([torch.cos(heading), torch.sin(heading)], dim=-1)
-    vel = torch.zeros((n, 6), device=env.device)
-    vel[:, 0:2] = direction * speed.unsqueeze(-1)
-    # Rolling without slip on flat ground: omega = (z_hat x v) / r.
-    vel[:, 3] = -direction[:, 1] * speed / radius
-    vel[:, 4] = direction[:, 0] * speed / radius
+    # Rolling without slip on flat ground.
+    vel = _rolling_ball_velocity(direction, speed, radius)
     ball.write_root_link_velocity_to_sim(vel, env_ids=env_ids)
 
 
@@ -561,6 +679,21 @@ class kick_contact_cycle:
     contact. ``ball_kick_contact_reward`` and ``kick_impact_reward``
     (mdp/rewards.py) read these to reward/penalize by foot correctness. Use
     with ``mode="step"``.
+
+    Shot balls (see ``_place_ball_near_robot``): the share of balls that are
+    shot at the robot is the ``shot_prob`` param. The curriculum term
+    ``anneal_event_param_linear`` (mdp/curriculums.py) changes it during
+    training, so this event reads the shot params from its call arguments at
+    each respawn. A shot ball needs no special kick detection: a kick needs a
+    real foot contact, so the high speed of a shot ball alone does not start
+    a kick window. A shot ball that passes the robot untouched is a miss:
+    its position along the shot direction (``env.ball_shot_dir_w``) is more
+    than ``miss_margin`` meters past the robot. The miss check uses the
+    persistent spawn-time flag ``env.ball_is_shot`` and ``env.ball_touched``,
+    not the instantaneous ball speed. Thus a static ball that a foot pushes
+    is never a miss. A missed ball respawns at once (new life, the episode
+    continues) and ``env.ball_missed`` is True for that step, for the
+    ``ball_missed_penalty`` reward.
     """
 
     def __init__(self, cfg, env: ManagerBasedRlEnv) -> None:
@@ -596,6 +729,8 @@ class kick_contact_cycle:
         # at the end of the window only if it moved far enough from here.
         env.kick_start_ball_xy = torch.zeros((env.num_envs, 2), device=env.device)
         self._min_ball_travel = cfg.params.get("min_ball_travel", 0.0)
+        self._miss_margin = cfg.params.get("miss_margin", 1.0)
+        _ensure_ball_life_state(env)
 
     def reset(self, env_ids) -> None:
         """No-op: this event has no instance state of its own that needs
@@ -657,14 +792,17 @@ class kick_contact_cycle:
         right_ball_sensor_name: str = "r_foot_ball_contact",
         left_ball_sensor_name: str = "l_foot_ball_contact",
         min_ball_travel: float = 0.0,
+        miss_margin: float = 1.0,
+        **shot_params,
     ) -> None:
         del (
             env_ids, robot_cfg, ball_cfg, foot_body_names, medial_signs,
             impact_speed_threshold, window_s, dist_range, angle_range_deg, kick_dir_cone_deg,
             anchor_body_name, angle_threshold_deg, right_ball_sensor_name, left_ball_sensor_name,
-            min_ball_travel,
+            min_ball_travel, miss_margin,
         )
-        # All params unused here; resolved once in __init__.
+        # The params are resolved one time in __init__. Only the shot params
+        # (``shot_params``) are read here, because a curriculum changes them.
 
         # Ball speed exceeding the threshold alone isn't enough: on
         # non-flat terrain a resting ball can pick up
@@ -681,8 +819,19 @@ class kick_contact_cycle:
             self._left_ball_sensor
         )
         kicked = (ball_speed > self._impact_speed_threshold) & foot_touching
+        env.ball_touched = env.ball_touched | foot_touching
+        env.ball_life_steps = env.ball_life_steps + 1
 
         idle = env.kick_timer == 0
+        # A shot ball that passed the robot untouched is a miss (see the class
+        # docstring). The robot position is the current one.
+        ball_xy = self._ball.data.root_link_pos_w[:, :2]
+        robot_xy = self._robot.data.root_link_pos_w[:, :2]
+        progress = torch.sum((ball_xy - robot_xy) * env.ball_shot_dir_w, dim=-1)
+        missed = (
+            env.ball_is_shot & ~env.ball_touched & idle & (progress > self._miss_margin)
+        )
+        env.ball_missed = missed
         new_contact = kicked & idle
         env.kick_new_contact = new_contact
         env.kick_timer = torch.where(
@@ -735,8 +884,6 @@ class kick_contact_cycle:
         expiring = env.kick_timer == 1  # last active step of the window
         env.kick_timer = torch.clamp(env.kick_timer - 1, min=0)
 
-        if not expiring.any():
-            return
         # The ball was touched (a kick needs a foot contact). It respawns only if
         # it also moved at least ``min_ball_travel`` from where it was kicked.
         # A weak tap ends the window without a respawn: the robot has to kick
@@ -745,12 +892,16 @@ class kick_contact_cycle:
             self._ball.data.root_link_pos_w[:, :2] - env.kick_start_ball_xy, dim=-1
         )
         expiring = expiring & (travel >= self._min_ball_travel)
-        if not expiring.any():
+        # A missed shot ball respawns too. The two sets are disjoint: a miss
+        # needs an untouched ball, an expiring window needs a touched one.
+        respawn = expiring | missed
+        if not respawn.any():
             return
-        ids = expiring.nonzero(as_tuple=False).squeeze(-1)
+        ids = respawn.nonzero(as_tuple=False).squeeze(-1)
         _place_ball_near_robot(
             env, ids, self._robot, self._ball,
             self._dist_range, self._angle_range_deg, self._kick_dir_cone_deg,
+            **shot_params,
         )
 
 

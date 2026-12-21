@@ -23,6 +23,9 @@ and WHEN that motion fires:
     isn't facing it, to discourage toe-poke/front-of-foot contact with either
     foot,
   - no termination for kicking with the "wrong" foot -- there isn't one.
+  - balls that are shot at the robot (share grows with a curriculum, see
+    BALL_SHOT_* below): the robot must deflect or intercept them. A shot ball
+    that passes the robot untouched respawns and gives a penalty.
 """
 
 import copy
@@ -207,6 +210,52 @@ KICK_DIR_SIGMA_END = math.radians(15.0)
 # too fast or too slow, 0.4 is a ball 60 % off the target speed (x1.6 or /1.6).
 KICK_SPEED_SIGMA_START = 1.2
 KICK_SPEED_SIGMA_END = 0.4
+
+# --- Balls shot at the robot ------------------------------------------------
+# At each ball spawn (episode reset, respawn after a kick or a miss) the ball is
+# "shot" at the robot with probability shot_prob, else it is static (as
+# before). The robot must deflect or intercept the shot ball. See
+# _place_ball_near_robot in mdp/events.py. Ported from the branch
+# moving-ball-interception (6fcf003), with these changes: a curriculum for the
+# share and the speed, an arrival speed instead of a launch speed, and a
+# respawn plus a penalty for a miss instead of a termination. The rewards keep
+# the present ball position as the target (no intercept point).
+#
+# Curriculum: no shot balls up to iteration BALL_SHOT_RAMP_ITERATIONS[0]. Then
+# the share rises linearly from BALL_SHOT_PROB_START to BALL_SHOT_PROB_END,
+# and the maximum arrival speed rises linearly from
+# BALL_SHOT_ARRIVAL_SPEED_MAX_START to BALL_SHOT_ARRIVAL_SPEED_MAX_END, both at
+# iteration BALL_SHOT_RAMP_ITERATIONS[1]. The ramp starts after the robot
+# learned to go to the static ball and touch it (ball_kick_contact stops at
+# iteration 2000), so the first shot balls are few and slow. With the random
+# pushes of the static balls, most balls move at the end.
+BALL_SHOT_PROB_START = 0.0
+BALL_SHOT_PROB_END = 0.75
+BALL_SHOT_RAMP_ITERATIONS = (3_000, 13_000)
+# Spawn distance (m) and bearing (+/- deg from the robot heading) of a shot
+# ball. The bearing is in front of the robot, so that a camera can see the ball.
+BALL_SHOT_DIST_RANGE = (2.5, 5.0)
+BALL_SHOT_BEARING_DEG = 60.0
+# Speed (m/s) of the ball when it arrives at the aim point, uniform in
+# [BALL_SHOT_ARRIVAL_SPEED_MIN, max]. The max follows the curriculum above. The
+# launch speed comes from the rolling friction model of random_ball_push, so a
+# slow ball on a high-friction draw also arrives. The launch speed is capped.
+BALL_SHOT_ARRIVAL_SPEED_MIN = 0.5
+BALL_SHOT_ARRIVAL_SPEED_MAX_START = 1.0
+BALL_SHOT_ARRIVAL_SPEED_MAX_END = 4.0
+BALL_SHOT_MAX_LAUNCH_SPEED = 10.0
+# Std (m) of the 2D Gaussian aim offset around the robot root position, as in
+# 6fcf003.
+BALL_SHOT_AIM_STD = 0.4
+# A shot ball that is this far (m) past the robot along its shot direction and
+# has no foot touch is a miss: it respawns and ball_missed gives a penalty.
+BALL_MISS_MARGIN = 1.0
+# The penalty value is 1 for one step, the reward manager multiplies by the
+# step time (0.02 s): -500 gives -10 per miss. A good kick gives about 10 to
+# 40 from kick_impact. Without a penalty, a miss would be free and gives a
+# new (possibly static and near) ball, so the robot could learn to let shot
+# balls pass.
+BALL_MISS_PENALTY_WEIGHT = -500.0
 
 
 def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
@@ -529,6 +578,12 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "foot_select_angle_threshold_deg": KICK_FOOT_SELECT_ANGLE_THRESHOLD_DEG,
     },
   )
+  # Penalty when a ball that was shot at the robot passes it untouched (see
+  # BALL_MISS_PENALTY_WEIGHT).
+  cfg.rewards["ball_missed"] = RewardTermCfg(
+    func=amp_mdp.ball_missed_penalty,
+    weight=BALL_MISS_PENALTY_WEIGHT,
+  )
   # Small penalty for foot sliding while grounded. mdp.feet_slip (mjlab base,
   # used by the locomotion task) gates this on a velocity command's magnitude;
   # the kick task has none, so this is the unconditional variant.
@@ -690,6 +745,20 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   )
 
   # --- Ball spawn (reset) + contact-driven reward window/reset (every step) --
+  # Params of the shot balls, shared by the reset event and the respawn in
+  # kick_contact_cycle. The curriculum "ball_shot_prob" below changes
+  # "shot_prob" in both terms.
+  def _shot_params() -> dict:
+    return {
+      "shot_prob": BALL_SHOT_PROB_START,
+      "shot_dist_range": BALL_SHOT_DIST_RANGE,
+      "shot_bearing_deg": BALL_SHOT_BEARING_DEG,
+      "shot_arrival_speed_min": BALL_SHOT_ARRIVAL_SPEED_MIN,
+      "shot_arrival_speed_max": BALL_SHOT_ARRIVAL_SPEED_MAX_START,
+      "shot_aim_std": BALL_SHOT_AIM_STD,
+      "shot_max_launch_speed": BALL_SHOT_MAX_LAUNCH_SPEED,
+    }
+
   cfg.events["reset_ball"] = EventTermCfg(
     func=amp_mdp.reset_ball_near_robot,
     mode="reset",
@@ -699,6 +768,7 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "dist_range": BALL_DIST_RANGE,
       "angle_range_deg": BALL_ANGLE_RANGE_DEG,
       "kick_dir_cone_deg": KICK_DIR_CONE_DEG,
+      **_shot_params(),
     },
   )
   # Random ball nudge every 0.5 to 3 s per env (not during the post-kick
@@ -737,6 +807,8 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "angle_threshold_deg": KICK_FOOT_SELECT_ANGLE_THRESHOLD_DEG,
       "right_ball_sensor_name": "r_foot_ball_contact",
       "left_ball_sensor_name": "l_foot_ball_contact",
+      "miss_margin": BALL_MISS_MARGIN,
+      **_shot_params(),
     },
   )
 
@@ -853,6 +925,32 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "end_step": 14000 * 24,
       "start_value": 0.0,
       "end_value": 1.0,
+    },
+  )
+  # Share of the balls that are shot at the robot (see BALL_SHOT_PROB_*). The
+  # logged value "Curriculum/ball_shot_prob" is the present probability.
+  cfg.curriculum["ball_shot_prob"] = CurriculumTermCfg(
+    func=amp_mdp.anneal_event_param_linear,
+    params={
+      "event_names": ["reset_ball", "kick_contact_cycle"],
+      "param_name": "shot_prob",
+      "start_step": BALL_SHOT_RAMP_ITERATIONS[0] * 24,
+      "end_step": BALL_SHOT_RAMP_ITERATIONS[1] * 24,
+      "start_value": BALL_SHOT_PROB_START,
+      "end_value": BALL_SHOT_PROB_END,
+    },
+  )
+  # Maximum arrival speed of the shot balls, on the same schedule: the first
+  # shot balls roll slowly.
+  cfg.curriculum["ball_shot_speed"] = CurriculumTermCfg(
+    func=amp_mdp.anneal_event_param_linear,
+    params={
+      "event_names": ["reset_ball", "kick_contact_cycle"],
+      "param_name": "shot_arrival_speed_max",
+      "start_step": BALL_SHOT_RAMP_ITERATIONS[0] * 24,
+      "end_step": BALL_SHOT_RAMP_ITERATIONS[1] * 24,
+      "start_value": BALL_SHOT_ARRIVAL_SPEED_MAX_START,
+      "end_value": BALL_SHOT_ARRIVAL_SPEED_MAX_END,
     },
   )
   cfg.curriculum["narrow_kick_height_dir_gate"] = CurriculumTermCfg(
