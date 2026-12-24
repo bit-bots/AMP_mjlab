@@ -3,12 +3,17 @@
 import dataclasses
 import os
 from dataclasses import dataclass, field
+from typing import Literal
 
 from mjlab.rl import RslRlModelCfg, RslRlPpoAlgorithmCfg
 
 from src.tasks.amp_loco.config.g1.rl_cfg import RslRlAmpRunnerCfg
 from src.tasks.amp_loco.config.piplus.env_cfgs import AMP_BODY_NAMES, ANCHOR_NAME
-from src.tasks.amp_loco.config.piplus.kick_env_cfg import AUX_OBS_GROUP
+from src.tasks.amp_loco.config.piplus.kick_env_cfg import (
+  ACTOR_HISTORY_STEPS,
+  AUX_OBS_GROUP,
+)
+from src.tasks.amp_loco.config.piplus.kick_symmetry import KICK_ACTOR_TERMS
 
 # Coefficient of the auxiliary state head loss of the kick tasks. The loss is
 # the mean of the per-term MSEs on normalized targets (about 1 at the start,
@@ -24,6 +29,39 @@ _MOTION_DATA_DIR = os.path.join(
 )
 
 _NUM_JOINTS = 20
+
+# Values per frame of the kick actor observation (72).
+KICK_ACTOR_STEP_DIM = sum(dim for _, dim in KICK_ACTOR_TERMS)
+
+
+@dataclass
+class ActorHistoryEncoderCfg:
+  """Encoder of the actor observation history (see
+  rsl_rl/modules/temporal_encoder.py).
+
+  The encoder is the first module of the actor. The MLP of ``hidden_dims``
+  gets the encoder output: the token of the newest frame (d_model values) and
+  the raw newest frame (step_dim values). The critic has no encoder.
+  """
+
+  # "transformer": the transformer encoder. "mlp": no encoder, the actor is
+  # the dense MLP on the flat history.
+  type: Literal["mlp", "transformer"] = "transformer"
+  # Frames in the history and values per frame. The product must be equal to
+  # the size of the actor observation.
+  num_steps: int = ACTOR_HISTORY_STEPS
+  step_dim: int = KICK_ACTOR_STEP_DIM
+  d_model: int = 64
+  num_heads: int = 4
+  num_layers: int = 2
+  ffn_dim: int = 128
+
+
+@dataclass
+class RslRlActorModelCfg(RslRlModelCfg):
+  """Actor model cfg with an encoder of the observation history."""
+
+  history_encoder: ActorHistoryEncoderCfg = field(default_factory=ActorHistoryEncoderCfg)
 
 
 def piplus_amp_ppo_runner_cfg() -> RslRlAmpRunnerCfg:
@@ -117,6 +155,7 @@ class RslRlAmpSymmetricRunnerCfg(RslRlAmpRunnerCfg):
   skip, aux head). The kick tasks use it also without symmetry."""
 
   algorithm: RslRlAmpPpoAlgorithmCfg = field(default_factory=RslRlAmpPpoAlgorithmCfg)
+  actor: RslRlActorModelCfg = field(default_factory=RslRlActorModelCfg)
 
 
 def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpSymmetricRunnerCfg:
@@ -160,8 +199,15 @@ def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpSymmetricRunnerCfg:
   base = piplus_amp_ppo_runner_cfg()
   # init_std=2.0 (was 1.0): a wider initial action-noise distribution for
   # more exploration early in training.
+  # The actor history has ACTOR_HISTORY_STEPS frames (3600 values). A
+  # transformer encoder over the frames replaces the dense first layer (1.8 M
+  # weights), which learned too slowly. The MLP head stays (512, 256, 128).
+  kick_actor = RslRlActorModelCfg(
+    **{f.name: getattr(base.actor, f.name) for f in dataclasses.fields(base.actor)},
+    history_encoder=ActorHistoryEncoderCfg(),
+  )
   kick_actor = dataclasses.replace(
-    base.actor,
+    kick_actor,
     distribution_cfg={**base.actor.distribution_cfg, "init_std": 2.0},
   )
   algorithm = RslRlAmpPpoAlgorithmCfg(
