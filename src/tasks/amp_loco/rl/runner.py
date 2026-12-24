@@ -11,6 +11,13 @@ from mjlab.rl.exporter_utils import (
 )
 from rsl_rl.runners.amp_on_policy_runner import AmpOnPolicyRunner
 
+# Batch size of the dummy input of the ONNX export. The exporter
+# (torch.export) sets a dimension of size 1 to a constant. Then a reshape in
+# the model (for example in the temporal encoder of the actor) gets a fixed
+# batch of 1, and the ONNX model fails for other batch sizes. A batch of 2
+# keeps the batch dimension dynamic.
+ONNX_EXPORT_DUMMY_BATCH = 2
+
 
 class _OnnxPolicyWrapper(torch.nn.Module):
   """Thin wrapper that exposes ``act_inference`` as ``forward`` for ONNX export.
@@ -82,7 +89,7 @@ class AMPOnPolicyRunner(AmpOnPolicyRunner):
     wrapper.to("cpu")
     wrapper.eval()
     num_obs = policy.actor[0].in_features
-    dummy_input = torch.zeros(1, num_obs)
+    dummy_input = torch.zeros(ONNX_EXPORT_DUMMY_BATCH, num_obs)
     os.makedirs(path, exist_ok=True)
     torch.onnx.export(
       wrapper,

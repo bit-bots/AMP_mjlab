@@ -115,7 +115,9 @@ def run_play(task_id: str, cfg: PlayConfig):
     wrapper.to("cpu")
     wrapper.eval()
     num_obs = policy.actor[0].in_features
-    dummy_input = torch.zeros(1, num_obs)
+    # Batch 2, not 1: torch.export sets a dimension of size 1 to a constant
+    # (see ONNX_EXPORT_DUMMY_BATCH in src/tasks/amp_loco/rl/runner.py).
+    dummy_input = torch.zeros(2, num_obs)
     torch.onnx.export(
       wrapper,
       dummy_input,
