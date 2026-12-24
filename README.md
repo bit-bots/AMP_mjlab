@@ -117,7 +117,7 @@ Shot balls (`kick_env_cfg.py`, `BALL_SHOT_*`):
 
 Auxiliary state head (training only, `rsl_rl/modules/aux_head.py`):
 
-- A linear head on the last hidden layer of the actor predicts the true present ball position, the ball position in 0.3 s (straight line), the ball velocity (torso frame) and the base linear velocity. The targets come from the observation group `aux`. The policy does not see this group.
+- A linear head on the last hidden layer of the actor predicts the true present ball position, the ball velocity (torso frame) and the base linear velocity. The targets come from the observation group `aux`. The policy does not see this group.
 - The loss is the masked MSE on normalized targets, times `algorithm.aux_loss_coef` (0.1 for the kick tasks, 0 switches the head off). The log shows `Loss/aux` and `Loss/aux_<term>`.
 - The head is not part of the policy. The checkpoint keeps it under `aux_head_state_dict`. The ONNX export and its input/output are the same as without the head. Checkpoints without the head load, and the head starts fresh.
 

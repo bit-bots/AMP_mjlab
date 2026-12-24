@@ -220,6 +220,7 @@ def object_pos_b_noisy_delayed_world(
     env: ManagerBasedRlEnv,
     object_cfg: SceneEntityCfg,
     anchor_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=()),
+    min_lag: int = 0,
     max_lag: int = 5,
     tanh_scale: float | None = None,
     **noise_kwargs,
@@ -235,7 +236,7 @@ def object_pos_b_noisy_delayed_world(
     Each step the noisy measurement is moved to the world frame with the anchor
     pose of that step and stored. The observation is the stored world position
     from ``lag`` steps ago, ``lag`` drawn per env and per step from
-    ``0..max_lag``, expressed with the anchor pose of now. A delay in the
+    ``min_lag..max_lag``, expressed with the anchor pose of now. A delay in the
     anchor frame would instead drag the ball with the old robot pose, so a
     turning robot would see a ball that is not where it really was. The
     delayed world position is kept in ``env.ball_obs_delayed_w`` (viewer ghost).
@@ -258,7 +259,7 @@ def object_pos_b_noisy_delayed_world(
         hist[fresh] = pos_w[fresh].unsqueeze(1)
     env._ball_obs_hist_w = hist
 
-    lag = torch.randint(0, max_lag + 1, (pos_w.shape[0],), device=pos_w.device)
+    lag = torch.randint(min_lag, max_lag + 1, (pos_w.shape[0],), device=pos_w.device)
     delayed_w = hist[torch.arange(pos_w.shape[0], device=pos_w.device), lag]
     env.ball_obs_delayed_w = delayed_w
     pos_b = quat_apply_inverse(anchor_quat_w, delayed_w - anchor_pos_w)

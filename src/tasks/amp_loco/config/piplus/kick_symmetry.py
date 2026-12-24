@@ -16,8 +16,9 @@ applies to all terms:
   - left/right bodies: swap the pair, then apply the vector rule,
   - scalars without a side (kick intensity, kick phase): no change.
 
-The actor and the critic use a time-major history (``history_ordering="time"``,
-4 frames), so the mirror applies to each frame. ``_check_kick_obs_layout``
+The actor and the critic use a time-major history (``history_ordering="time"``;
+ACTOR_HISTORY_STEPS and CRITIC_HISTORY_STEPS frames), so the mirror applies to
+each frame. ``_check_kick_obs_layout``
 compares the layout below with the env and raises an error on a mismatch.
 
 The rsl_rl copy in this repo calls the function as
@@ -31,6 +32,10 @@ from typing import Callable
 import torch
 
 from src.tasks.amp_loco.config.piplus.env_cfgs import AMP_BODY_NAMES
+from src.tasks.amp_loco.config.piplus.kick_env_cfg import (
+  ACTOR_HISTORY_STEPS,
+  CRITIC_HISTORY_STEPS,
+)
 
 # Joint order of the env (robot entity) and of the AMP motion data.
 PIPLUS_JOINT_NAMES: tuple[str, ...] = (
@@ -43,7 +48,6 @@ PIPLUS_JOINT_NAMES: tuple[str, ...] = (
 )
 JOINT_DIM = len(PIPLUS_JOINT_NAMES)
 NUM_BODIES = len(AMP_BODY_NAMES)
-HISTORY_LENGTH = 4
 
 
 def _lr_swap_index(names: tuple[str, ...]) -> tuple[int, ...]:
@@ -149,30 +153,32 @@ _TERM_MIRROR: dict[str, Callable[[torch.Tensor], torch.Tensor]] = {
 }
 
 
-def _mirror_group(obs: torch.Tensor, terms: tuple[tuple[str, int], ...]) -> torch.Tensor:
+def _mirror_group(
+  obs: torch.Tensor, terms: tuple[tuple[str, int], ...], history: int
+) -> torch.Tensor:
   frame_dim = sum(d for _, d in terms)
-  if obs.shape[-1] != HISTORY_LENGTH * frame_dim:
+  if obs.shape[-1] != history * frame_dim:
     raise ValueError(
       f"Kick observation dim mismatch: got {obs.shape[-1]}, expected "
-      f"{HISTORY_LENGTH} x {frame_dim} = {HISTORY_LENGTH * frame_dim}."
+      f"{history} x {frame_dim} = {history * frame_dim}."
     )
   n = obs.shape[0]
   # Time-major history: [frame_0 terms, frame_1 terms, ...].
-  frames = obs.reshape(n * HISTORY_LENGTH, frame_dim)
+  frames = obs.reshape(n * history, frame_dim)
   out = torch.empty_like(frames)
   start = 0
   for name, dim in terms:
     out[:, start : start + dim] = _TERM_MIRROR[name](frames[:, start : start + dim])
     start += dim
-  return out.reshape(n, HISTORY_LENGTH * frame_dim)
+  return out.reshape(n, history * frame_dim)
 
 
 def mirror_kick_actor_obs(obs: torch.Tensor) -> torch.Tensor:
-  return _mirror_group(obs, KICK_ACTOR_TERMS)
+  return _mirror_group(obs, KICK_ACTOR_TERMS, ACTOR_HISTORY_STEPS)
 
 
 def mirror_kick_critic_obs(obs: torch.Tensor) -> torch.Tensor:
-  return _mirror_group(obs, KICK_CRITIC_TERMS)
+  return _mirror_group(obs, KICK_CRITIC_TERMS, CRITIC_HISTORY_STEPS)
 
 
 def mirror_kick_actions(actions: torch.Tensor) -> torch.Tensor:
@@ -197,16 +203,19 @@ def _check_kick_obs_layout(env) -> None:
   unwrapped = getattr(env, "unwrapped", env)
   om = unwrapped.observation_manager
   am = unwrapped.action_manager
-  for group, terms in (("actor", KICK_ACTOR_TERMS), ("critic", KICK_CRITIC_TERMS)):
+  for group, terms, history in (
+    ("actor", KICK_ACTOR_TERMS, ACTOR_HISTORY_STEPS),
+    ("critic", KICK_CRITIC_TERMS, CRITIC_HISTORY_STEPS),
+  ):
     got = [
       (name, tuple(int(d) for d in dims))
       for name, dims in zip(om.active_terms[group], om.group_obs_term_dim[group])
     ]
-    expected = [(name, (HISTORY_LENGTH, dim)) for name, dim in terms]
+    expected = [(name, (history, dim)) for name, dim in terms]
     if got != expected:
       raise ValueError(
         f"Pi Plus kick '{group}' observation layout mismatch: got {got}, "
-        f"expected {expected} (history {HISTORY_LENGTH})."
+        f"expected {expected} (history {history})."
       )
     if om.cfg[group].history_ordering != "time":
       raise ValueError(

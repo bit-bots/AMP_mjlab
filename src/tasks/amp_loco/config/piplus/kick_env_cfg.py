@@ -67,9 +67,15 @@ KICK_MIN_BALL_TRAVEL = 0.03
 # Random ball nudges: interval per env (s) and how far the ball rolls (m).
 BALL_PUSH_INTERVAL_S = (0.5, 3.0)
 BALL_PUSH_DISTANCE_RANGE = (0.05, 2.0)
-# Actor ball position delay: up to 0.1 s (5 steps of 0.02 s), applied to the
-# world-frame position (see object_pos_b_noisy_delayed_world).
-BALL_OBS_MAX_LAG_STEPS = 5
+# Actor ball delay: 2 to 3 control steps of 0.02 s (40 to 60 ms), drawn per env
+# and per step. It is applied to the world-frame ball position (see
+# object_pos_b_noisy_delayed_world) and to the kick direction.
+BALL_OBS_MIN_LAG_STEPS = 2
+BALL_OBS_MAX_LAG_STEPS = 3
+# Observation history of the actor, in control steps (50 steps = 1 s). The
+# critic keeps a short history. The mirror loss reads both numbers.
+ACTOR_HISTORY_STEPS = 50
+CRITIC_HISTORY_STEPS = 4
 # No pushes before iteration 2000; the push chance then rises linearly to 1
 # at iteration 15000.
 BALL_PUSH_RAMP_ITERATIONS = (2_000, 15_000)
@@ -261,8 +267,6 @@ BALL_MISS_PENALTY_WEIGHT = -500.0
 # Observation group that the policy never sees. AMPPPO reads it as the
 # targets of the auxiliary state head (see rsl_rl/modules/aux_head.py).
 AUX_OBS_GROUP = "aux"
-# Look-ahead time (s) of the extrapolated ball position target.
-AUX_BALL_HORIZON_S = 0.3
 # The ball targets are masked out if the ball is farther than this (m) from
 # the torso, or if the ball spawned less than AUX_BALL_MIN_LIFE_STEPS steps
 # ago (the delayed actor observation can still show the old ball).
@@ -488,6 +492,8 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   # Overrides the clean copy from the loop above (can't use the generic
   # per-term GaussianNoiseCfg here since the std needs to depend on
   # per-env kick-phase state).
+  cfg.observations["actor"].history_length = ACTOR_HISTORY_STEPS
+  cfg.observations["critic"].history_length = CRITIC_HISTORY_STEPS
   cfg.observations["actor"].terms["ball_pos_b"] = ObservationTermCfg(
     func=amp_mdp.object_pos_b_noisy_delayed_world,
     params={
@@ -502,6 +508,7 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       # ball's own local-frame position treated as polar coordinates.
       "range_noise_std": 0.01,
       "bearing_noise_std_deg": 2.0,
+      "min_lag": BALL_OBS_MIN_LAG_STEPS,
       "max_lag": BALL_OBS_MAX_LAG_STEPS,
       "tanh_scale": BALL_POS_TANH_SCALE_M,
     },
@@ -517,6 +524,7 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     # Random up-to-0.1s delay (5 steps), same as ball_pos_b above -- delaying a buffered
     # sequence of already-unit-norm vectors just returns an older valid one,
     # so this doesn't reintroduce the norm-corruption issue noise did.
+    delay_min_lag=BALL_OBS_MIN_LAG_STEPS,
     delay_max_lag=BALL_OBS_MAX_LAG_STEPS,
   )
 
@@ -534,10 +542,6 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "ball_pos_b": ObservationTermCfg(
         func=amp_mdp.aux_ball_pos_b,
         params={"object_cfg": _ball, "anchor_cfg": _anchor, "horizon_s": 0.0},
-      ),
-      "ball_pos_future_b": ObservationTermCfg(
-        func=amp_mdp.aux_ball_pos_b,
-        params={"object_cfg": _ball, "anchor_cfg": _anchor, "horizon_s": AUX_BALL_HORIZON_S},
       ),
       "ball_lin_vel_b": ObservationTermCfg(
         func=amp_mdp.object_lin_vel_b,
