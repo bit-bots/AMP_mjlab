@@ -53,6 +53,11 @@ def _migrate_train_cfg(train_cfg: dict) -> None:
             "critic_hidden_dims": list(critic_cfg.get("hidden_dims", [256, 256, 256])),
             "activation": actor_cfg.get("activation", "elu"),
         }
+        # Optional encoder of the actor observation history (see
+        # rsl_rl/modules/temporal_encoder.py). The critic has no encoder.
+        history_encoder = actor_cfg.get("history_encoder")
+        if history_encoder:
+            policy_cfg["actor_history_encoder"] = dict(history_encoder)
         dist_cfg = actor_cfg.get("distribution_cfg") or {}
         if dist_cfg:
             policy_cfg["init_noise_std"] = dist_cfg.get("init_std", 1.0)

@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 from torch.distributions import Normal
 
+from rsl_rl.modules.temporal_encoder import build_history_encoder
 from rsl_rl.utils import resolve_nn_activation
 
 
@@ -38,6 +39,7 @@ class ActorCritic(nn.Module):
         activation="elu",
         init_noise_std=1.0,
         noise_std_type: str = "scalar",
+        actor_history_encoder: dict | None = None,
         **kwargs,
     ):
         if kwargs:
@@ -46,12 +48,20 @@ class ActorCritic(nn.Module):
                 + str([key for key in kwargs.keys()])
             )
         super().__init__()
+        activation_name = activation
         activation = resolve_nn_activation(activation)
 
         mlp_input_dim_a = num_actor_obs
         mlp_input_dim_c = num_critic_obs
         # Policy
         actor_layers = []
+        # Optional encoder of the actor observation history. It is the first
+        # module of self.actor, and the MLP gets its output. None (the
+        # default) keeps the dense MLP on the flat observation.
+        encoder = build_history_encoder(actor_history_encoder or {}, num_actor_obs, activation_name)
+        if encoder is not None:
+            actor_layers.append(encoder)
+            mlp_input_dim_a = encoder.out_features
         actor_layers.append(nn.Linear(mlp_input_dim_a, actor_hidden_dims[0]))
         actor_layers.append(activation)
         for layer_index in range(len(actor_hidden_dims)):
