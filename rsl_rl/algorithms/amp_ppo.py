@@ -501,7 +501,17 @@ class AMPPPO:
                 # If the mirror loss is off, compute it only as a metric (no gradient).
                 with torch.set_grad_enabled(self.symmetry["use_mirror_loss"]):
                     # actions predicted by the actor for symmetrically-augmented observations
-                    mean_actions_batch = self.policy.act_inference(obs_batch.detach().clone())
+                    if self.symmetry["use_data_augmentation"] and not self.policy.is_recurrent:
+                        # The PPO pass above used the same augmented batch.
+                        # Its action mean is equal to act_inference(obs_batch).
+                        # Use it again: a second pass through the actor needs
+                        # much memory with a large actor input (for example
+                        # the temporal encoder at 8192 envs).
+                        mean_actions_batch = self.policy.action_mean
+                        if not self.symmetry["use_mirror_loss"]:
+                            mean_actions_batch = mean_actions_batch.detach()
+                    else:
+                        mean_actions_batch = self.policy.act_inference(obs_batch.detach().clone())
 
                     # compute the symmetrically augmented actions
                     # note: we are assuming the first augmentation is the original one.
