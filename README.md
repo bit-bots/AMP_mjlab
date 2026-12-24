@@ -121,14 +121,15 @@ Auxiliary state head (training only, `rsl_rl/modules/aux_head.py`):
 - The loss is the masked MSE on normalized targets, times `algorithm.aux_loss_coef` (0.1 for the kick tasks, 0 switches the head off). The log shows `Loss/aux` and `Loss/aux_<term>`.
 - The head is not part of the policy. The checkpoint keeps it under `aux_head_state_dict`. The ONNX export and its input/output are the same as without the head. Checkpoints without the head load, and the head starts fresh.
 
-Temporal encoder of the actor (`rsl_rl/modules/temporal_encoder.py`):
+Actor observation and ball history encoder (`rsl_rl/modules/temporal_encoder.py`):
 
-- The actor gets 50 frames of 72 values (3600 values, time-major, oldest frame first). A transformer encoder replaces the dense first layer of the actor MLP.
-- The encoder cuts the history into patches of 5 frames (10 tokens), embeds each patch with a shared linear layer and adds a learned position embedding. Two pre-LayerNorm blocks (d_model 64, 4 heads, FFN 128) follow. The token of the newest patch and the raw newest frame go into the MLP (512, 256, 128).
-- The rl cfg selects it with `actor.history_encoder` (`ActorHistoryEncoderCfg` in `src/tasks/amp_loco/config/piplus/rl_cfg.py`). The type `mlp` gives the dense actor again. The critic stays a dense MLP.
-- The ONNX export does not change: input `obs [batch, 3600]`, output `actions [batch, 20]`.
+- Each actor term has its own history (`kick_env_cfg.py`): the ball position `ball_pos_b` has 50 steps (`BALL_HISTORY_STEPS`, 1 s). All other actor terms have 4 steps (`ACTOR_PROPRIO_HISTORY_STEPS`). The actor group has no group history, so the layout is term-major: the steps of one term are together, oldest step first. The actor observation has 426 values. The critic keeps 4 time-major steps of all terms (788 values).
+- The first module of the actor (`BallHistoryEncoder`) cuts the ball block (50 x 3) out of the actor observation. A transformer encodes it: patches of 5 steps (10 tokens), a shared linear embedding, a learned position embedding and two pre-LayerNorm blocks (d_model 64, 4 heads, FFN 128). The MLP (512, 256, 128) gets the other actor values unchanged, the ball token and the raw newest ball step.
+- The rl cfg selects it with `actor.history_encoder` (`ActorHistoryEncoderCfg` in `src/tasks/amp_loco/config/piplus/rl_cfg.py`). The type `mlp` gives the dense actor on all 426 values. The critic stays a dense MLP.
+- The mirror loss (`kick_symmetry.py`) uses the per-term layout `KICK_ACTOR_LAYOUT` for the actor.
+- ONNX export: input `obs [batch, 426]`, output `actions [batch, 20]`.
 
-Unit tests: `PYTHONPATH=. .venv/bin/python tests/test_aux_head.py` and `PYTHONPATH=. .venv/bin/python tests/test_temporal_encoder.py` (the ONNX test needs onnxruntime, else it is skipped).
+Unit tests: `PYTHONPATH=. .venv/bin/python tests/test_aux_head.py` and `tests/test_temporal_encoder.py` and `tests/test_kick_mirror.py` (the ONNX test needs onnxruntime, else it is skipped).
 
 ## Motion Data Preparation
 
