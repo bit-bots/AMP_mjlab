@@ -16,9 +16,13 @@ applies to all terms:
   - left/right bodies: swap the pair, then apply the vector rule,
   - scalars without a side (kick intensity, kick phase): no change.
 
-The actor and the critic use a time-major history (``history_ordering="time"``;
-ACTOR_HISTORY_STEPS and CRITIC_HISTORY_STEPS frames), so the mirror applies to
-each frame. ``_check_kick_obs_layout``
+History layouts:
+  - critic: time-major (``history_ordering="time"``), CRITIC_HISTORY_STEPS
+    frames of all terms: [frame_0 terms, frame_1 terms, ...],
+  - actor: term-major, each term with its own history (``actor_term_history_steps``:
+    BALL_HISTORY_STEPS for the ball position, ACTOR_PROPRIO_HISTORY_STEPS for
+    the other terms): [term_0 steps, term_1 steps, ...], oldest step first.
+The mirror applies to each step of each term. ``_check_kick_obs_layout``
 compares the layout below with the env and raises an error on a mismatch.
 
 The rsl_rl copy in this repo calls the function as
@@ -33,8 +37,8 @@ import torch
 
 from src.tasks.amp_loco.config.piplus.env_cfgs import AMP_BODY_NAMES
 from src.tasks.amp_loco.config.piplus.kick_env_cfg import (
-  ACTOR_HISTORY_STEPS,
   CRITIC_HISTORY_STEPS,
+  actor_term_history_steps,
 )
 
 # Joint order of the env (robot entity) and of the AMP motion data.
@@ -101,6 +105,24 @@ KICK_CRITIC_TERMS: tuple[tuple[str, int], ...] = (
   ("kick_dir_b", 2),
   ("kick_intensity", 1),
 )
+
+
+# Actor layout: (term name, dim per step, history steps), term-major.
+KICK_ACTOR_LAYOUT: tuple[tuple[str, int, int], ...] = tuple(
+  (name, dim, actor_term_history_steps(name)) for name, dim in KICK_ACTOR_TERMS
+)
+KICK_ACTOR_OBS_DIM = sum(dim * hist for _, dim, hist in KICK_ACTOR_LAYOUT)
+
+
+def actor_term_slice(term_name: str) -> tuple[int, int, int]:
+  """Start column, history steps and dim per step of an actor term in the
+  flat (term-major) actor observation."""
+  start = 0
+  for name, dim, hist in KICK_ACTOR_LAYOUT:
+    if name == term_name:
+      return start, hist, dim
+    start += dim * hist
+  raise KeyError(f"No actor term '{term_name}'.")
 
 
 def _sign(x: torch.Tensor, signs: tuple[float, ...]) -> torch.Tensor:
@@ -173,8 +195,29 @@ def _mirror_group(
   return out.reshape(n, history * frame_dim)
 
 
+def _mirror_group_term_major(
+  obs: torch.Tensor, layout: tuple[tuple[str, int, int], ...]
+) -> torch.Tensor:
+  """Mirror a term-major observation with a history length per term."""
+  total = sum(dim * hist for _, dim, hist in layout)
+  if obs.shape[-1] != total:
+    raise ValueError(
+      f"Kick observation dim mismatch: got {obs.shape[-1]}, expected {total} "
+      f"(term-major layout {layout})."
+    )
+  n = obs.shape[0]
+  out = torch.empty_like(obs)
+  start = 0
+  for name, dim, hist in layout:
+    stop = start + dim * hist
+    steps = obs[:, start:stop].reshape(n * hist, dim)
+    out[:, start:stop] = _TERM_MIRROR[name](steps).reshape(n, dim * hist)
+    start = stop
+  return out
+
+
 def mirror_kick_actor_obs(obs: torch.Tensor) -> torch.Tensor:
-  return _mirror_group(obs, KICK_ACTOR_TERMS, ACTOR_HISTORY_STEPS)
+  return _mirror_group_term_major(obs, KICK_ACTOR_LAYOUT)
 
 
 def mirror_kick_critic_obs(obs: torch.Tensor) -> torch.Tensor:
@@ -203,25 +246,37 @@ def _check_kick_obs_layout(env) -> None:
   unwrapped = getattr(env, "unwrapped", env)
   om = unwrapped.observation_manager
   am = unwrapped.action_manager
-  for group, terms, history in (
-    ("actor", KICK_ACTOR_TERMS, ACTOR_HISTORY_STEPS),
-    ("critic", KICK_CRITIC_TERMS, CRITIC_HISTORY_STEPS),
+  for group, expected, ordering in (
+    # A flat term history has the term dim (hist * dim,) in mjlab.
+    ("actor", [(name, (hist * dim,)) for name, dim, hist in KICK_ACTOR_LAYOUT], "term"),
+    ("critic", [(name, (CRITIC_HISTORY_STEPS, dim)) for name, dim in KICK_CRITIC_TERMS], "time"),
   ):
     got = [
       (name, tuple(int(d) for d in dims))
       for name, dims in zip(om.active_terms[group], om.group_obs_term_dim[group])
     ]
-    expected = [(name, (history, dim)) for name, dim in terms]
     if got != expected:
       raise ValueError(
         f"Pi Plus kick '{group}' observation layout mismatch: got {got}, "
-        f"expected {expected} (history {history})."
+        f"expected {expected}."
       )
-    if om.cfg[group].history_ordering != "time":
-      raise ValueError(
-        f"Pi Plus kick '{group}' history ordering must be 'time', got "
-        f"'{om.cfg[group].history_ordering}'."
-      )
+    group_cfg = om.cfg[group]
+    if ordering == "time":
+      # A group history makes mjlab interleave the terms by time step.
+      if group_cfg.history_ordering != "time" or group_cfg.history_length is None:
+        raise ValueError(
+          f"Pi Plus kick '{group}' needs a group history with ordering 'time', got "
+          f"history_length={group_cfg.history_length}, ordering '{group_cfg.history_ordering}'."
+        )
+    else:
+      # No group history: each term flattens its own history (term-major).
+      flat = all(t.flatten_history_dim for t in om._group_obs_term_cfgs[group])
+      if group_cfg.history_length is not None or not flat:
+        raise ValueError(
+          f"Pi Plus kick '{group}' needs a term-major layout (no group history, "
+          f"flatten_history_dim=True on each term), got history_length="
+          f"{group_cfg.history_length}, all terms flat: {flat}."
+        )
     # The body mirror needs the AMP body order.
     for term_name, term_cfg in zip(om.active_terms[group], om._group_obs_term_cfgs[group]):
       body_cfg = term_cfg.params.get("body_cfg")

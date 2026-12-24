@@ -72,10 +72,45 @@ BALL_PUSH_DISTANCE_RANGE = (0.05, 2.0)
 # object_pos_b_noisy_delayed_world) and to the kick direction.
 BALL_OBS_MIN_LAG_STEPS = 2
 BALL_OBS_MAX_LAG_STEPS = 3
-# Observation history of the actor, in control steps (50 steps = 1 s). The
-# critic keeps a short history. The mirror loss reads both numbers.
-ACTOR_HISTORY_STEPS = 50
+# Observation history of the actor, in control steps of 0.02 s. Each actor
+# term has its own history (term-major layout, see _set_actor_term_history):
+#   - the ball position: BALL_HISTORY_STEPS (50 steps = 1 s). A separate
+#     transformer encoder in the actor reads it (rl_cfg.py),
+#   - all other actor terms: ACTOR_PROPRIO_HISTORY_STEPS (the short history of
+#     the dense actor before the long history).
+# The critic keeps a short history for all terms (time-major). The mirror
+# loss and the actor encoder read these numbers.
+BALL_HISTORY_TERM = "ball_pos_b"
+BALL_HISTORY_STEPS = 50
+ACTOR_PROPRIO_HISTORY_STEPS = 4
 CRITIC_HISTORY_STEPS = 4
+
+
+def actor_term_history_steps(term_name: str) -> int:
+  """History length (control steps) of an actor observation term."""
+  return BALL_HISTORY_STEPS if term_name == BALL_HISTORY_TERM else ACTOR_PROPRIO_HISTORY_STEPS
+
+
+def _set_actor_term_history(group: ObservationGroupCfg) -> None:
+  """Give each actor term its own history length.
+
+  The mjlab ObservationManager applies a group history_length to all terms of
+  the group. Thus the group value must be None. Then each term keeps its own
+  history_length and flattens its history (flatten_history_dim=True): the
+  values of one term are [step_0, step_1, ...], oldest step first. The group
+  concatenates the terms in term order (term-major). history_ordering="term"
+  states this layout (mjlab uses the field only with a group history; the
+  rollout diagnostics read it).
+  """
+  group.history_length = None
+  group.history_ordering = "term"
+  for name, term in list(group.terms.items()):
+    if term is None:
+      continue
+    # A copy: the actor and the critic can share term objects.
+    group.terms[name] = dataclasses.replace(
+      term, history_length=actor_term_history_steps(name), flatten_history_dim=True
+    )
 # No pushes before iteration 2000; the push chance then rises linearly to 1
 # at iteration 15000.
 BALL_PUSH_RAMP_ITERATIONS = (2_000, 15_000)
@@ -492,7 +527,6 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   # Overrides the clean copy from the loop above (can't use the generic
   # per-term GaussianNoiseCfg here since the std needs to depend on
   # per-env kick-phase state).
-  cfg.observations["actor"].history_length = ACTOR_HISTORY_STEPS
   cfg.observations["critic"].history_length = CRITIC_HISTORY_STEPS
   cfg.observations["actor"].terms["ball_pos_b"] = ObservationTermCfg(
     func=amp_mdp.object_pos_b_noisy_delayed_world,
@@ -527,6 +561,9 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     delay_min_lag=BALL_OBS_MIN_LAG_STEPS,
     delay_max_lag=BALL_OBS_MAX_LAG_STEPS,
   )
+
+  # Per-term history of the actor (after the last change of an actor term).
+  _set_actor_term_history(cfg.observations["actor"])
 
   # --- Privileged targets of the auxiliary state head (training only) ------
   # The policy and the critic do not see this group. AMPPPO uses it as the
