@@ -31,7 +31,7 @@ HIDDEN = [512, 256, 128]
 def _encoder_cfg():
   return {
     "type": "transformer", "num_steps": NUM_STEPS, "step_dim": STEP_DIM,
-    "d_model": 64, "num_heads": 4, "num_layers": 2, "ffn_dim": 128,
+    "d_model": 64, "num_heads": 4, "num_layers": 2, "ffn_dim": 128, "patch_len": 5,
   }
 
 

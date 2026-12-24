@@ -6,9 +6,15 @@ The mjlab ObservationManager puts the OLDEST frame at index 0 and the NEWEST
 frame at index ``num_steps - 1`` (``CircularBuffer.buffer``).
 
 ``TemporalTransformerEncoder`` replaces the large dense first layer of the
-actor MLP. It embeds each frame with a shared linear layer, adds a learned
-position embedding, and applies pre-LayerNorm transformer blocks. The read-out
-is the token of the newest frame, concatenated with the raw newest frame.
+actor MLP. It cuts the history into patches of ``patch_len`` consecutive
+frames (one token for each patch, as in a vision transformer). It embeds each
+patch with a shared linear layer, adds a learned position embedding, and
+applies pre-LayerNorm transformer blocks. The read-out is the token of the
+newest patch, concatenated with the raw newest frame.
+
+The patches keep the attention small. With one token for each of 50 frames,
+the PPO update at 8192 envs (about 250 k actor samples in one mini-batch
+graph: PPO, mirror loss and aux head) needed more than the 32 GB of the GPU.
 
 The blocks use only plain torch operations (Linear, LayerNorm, matmul,
 softmax). Thus the ONNX export (opset 18) needs no custom kernels.
@@ -85,7 +91,7 @@ class TemporalTransformerEncoder(nn.Module):
     """Transformer encoder over a flat, time-major observation history.
 
     Input: (B, num_steps * step_dim), 2-D. Output: (B, d_model + step_dim), the
-    LayerNorm-ed token of the newest frame and the raw newest frame.
+    LayerNorm-ed token of the newest patch and the raw newest frame.
     """
 
     def __init__(
@@ -96,20 +102,25 @@ class TemporalTransformerEncoder(nn.Module):
         num_heads: int,
         num_layers: int,
         ffn_dim: int,
+        patch_len: int,
         activation: str = "elu",
     ):
         super().__init__()
-        if num_steps < 1 or step_dim < 1 or num_layers < 1:
-            raise ValueError("num_steps, step_dim and num_layers must be at least 1.")
+        if num_steps < 1 or step_dim < 1 or num_layers < 1 or patch_len < 1:
+            raise ValueError("num_steps, step_dim, num_layers and patch_len must be at least 1.")
+        if num_steps % patch_len != 0:
+            raise ValueError(f"num_steps {num_steps} is not divisible by patch_len {patch_len}.")
         self.num_steps = num_steps
         self.step_dim = step_dim
+        self.patch_len = patch_len
+        self.num_tokens = num_steps // patch_len
         # The ONNX export reads ``policy.actor[0].in_features`` for the size
         # of the dummy input. The encoder is ``actor[0]``, so it has the same
         # two attributes as an nn.Linear.
         self.in_features = num_steps * step_dim
         self.out_features = d_model + step_dim
-        self.embed = nn.Sequential(nn.Linear(step_dim, d_model), resolve_nn_activation(activation))
-        self.pos_embed = nn.Parameter(torch.zeros(num_steps, d_model))
+        self.embed = nn.Sequential(nn.Linear(patch_len * step_dim, d_model), resolve_nn_activation(activation))
+        self.pos_embed = nn.Parameter(torch.zeros(self.num_tokens, d_model))
         nn.init.normal_(self.pos_embed, std=POS_EMBED_INIT_STD)
         self.blocks = nn.ModuleList(
             _TransformerBlock(d_model, num_heads, ffn_dim, activation) for _ in range(num_layers)
@@ -117,9 +128,12 @@ class TemporalTransformerEncoder(nn.Module):
         self.norm_out = nn.LayerNorm(d_model)
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
-        frames = obs.reshape(-1, self.num_steps, self.step_dim)
-        newest = frames[:, -1, :]
-        x = self.embed(frames) + self.pos_embed
+        # Time-major and oldest first: patch i holds the frames
+        # i * patch_len ... (i + 1) * patch_len - 1. The last patch holds the
+        # newest frame at its end.
+        patches = obs.reshape(-1, self.num_tokens, self.patch_len * self.step_dim)
+        newest = obs[:, -self.step_dim :]
+        x = self.embed(patches) + self.pos_embed
         last = len(self.blocks) - 1
         for i, block in enumerate(self.blocks):
             x = block(x, newest_only=(i == last))
@@ -152,6 +166,7 @@ def build_history_encoder(cfg: dict, num_obs: int, activation: str) -> nn.Module
         num_heads=int(cfg.pop("num_heads")),
         num_layers=int(cfg.pop("num_layers")),
         ffn_dim=int(cfg.pop("ffn_dim")),
+        patch_len=int(cfg.pop("patch_len")),
         activation=activation,
     )
     if cfg:

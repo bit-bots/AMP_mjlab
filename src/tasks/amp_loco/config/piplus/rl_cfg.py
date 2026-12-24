@@ -55,6 +55,10 @@ class ActorHistoryEncoderCfg:
   num_heads: int = 4
   num_layers: int = 2
   ffn_dim: int = 128
+  # Frames in one token (patch). 5 frames (0.1 s) give 10 tokens for the
+  # 50-frame history. One token for each frame needed too much GPU memory in
+  # the PPO update at 8192 envs.
+  patch_len: int = 5
 
 
 @dataclass
@@ -200,7 +204,7 @@ def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpSymmetricRunnerCfg:
   # init_std=2.0 (was 1.0): a wider initial action-noise distribution for
   # more exploration early in training.
   # The actor history has ACTOR_HISTORY_STEPS frames (3600 values). A
-  # transformer encoder over the frames replaces the dense first layer (1.8 M
+  # transformer encoder over patches of frames replaces the dense first layer (1.8 M
   # weights), which learned too slowly. The MLP head stays (512, 256, 128).
   kick_actor = RslRlActorModelCfg(
     **{f.name: getattr(base.actor, f.name) for f in dataclasses.fields(base.actor)},
