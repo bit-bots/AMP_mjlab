@@ -121,7 +121,14 @@ Auxiliary state head (training only, `rsl_rl/modules/aux_head.py`):
 - The loss is the masked MSE on normalized targets, times `algorithm.aux_loss_coef` (0.1 for the kick tasks, 0 switches the head off). The log shows `Loss/aux` and `Loss/aux_<term>`.
 - The head is not part of the policy. The checkpoint keeps it under `aux_head_state_dict`. The ONNX export and its input/output are the same as without the head. Checkpoints without the head load, and the head starts fresh.
 
-Unit tests: `PYTHONPATH=. .venv/bin/python tests/test_aux_head.py`.
+Temporal encoder of the actor (`rsl_rl/modules/temporal_encoder.py`):
+
+- The actor gets 50 frames of 72 values (3600 values, time-major, oldest frame first). A transformer encoder replaces the dense first layer of the actor MLP.
+- The encoder cuts the history into patches of 5 frames (10 tokens), embeds each patch with a shared linear layer and adds a learned position embedding. Two pre-LayerNorm blocks (d_model 64, 4 heads, FFN 128) follow. The token of the newest patch and the raw newest frame go into the MLP (512, 256, 128).
+- The rl cfg selects it with `actor.history_encoder` (`ActorHistoryEncoderCfg` in `src/tasks/amp_loco/config/piplus/rl_cfg.py`). The type `mlp` gives the dense actor again. The critic stays a dense MLP.
+- The ONNX export does not change: input `obs [batch, 3600]`, output `actions [batch, 20]`.
+
+Unit tests: `PYTHONPATH=. .venv/bin/python tests/test_aux_head.py` and `PYTHONPATH=. .venv/bin/python tests/test_temporal_encoder.py` (the ONNX test needs onnxruntime, else it is skipped).
 
 ## Motion Data Preparation
 
