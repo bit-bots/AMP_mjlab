@@ -298,6 +298,29 @@ BALL_MISS_MARGIN = 1.0
 # balls pass.
 BALL_MISS_PENALTY_WEIGHT = -500.0
 
+# --- Reward for moving toward the path of a fast shot ball -----------------
+# Active only while a shot ball has no foot touch, rolls faster than this
+# speed (m/s) and has not yet passed the robot. See intercept_path_reward.
+INTERCEPT_MIN_BALL_SPEED = 1.0
+# The robot must be more than this distance (m) ahead of the ball along the
+# ball velocity. Closer, the ball is at the robot and the direction of the path
+# is not stable.
+INTERCEPT_MIN_ALONG = 0.3
+# The path is a lane of this half width (m). The shot aim has a Gaussian offset
+# of BALL_SHOT_AIM_STD around the robot, and a foot reaches about 0.2 m to the
+# side. Inside the lane the reward is zero.
+INTERCEPT_DEADBAND = 0.2
+# The paid speed rises from zero at the edge of the lane to the maximum over
+# this distance (m).
+INTERCEPT_RAMP = 0.6
+# Maximum paid speed (m/s) toward the path. Slightly above APPROACH_MAX_SPEED,
+# because a shot ball arrives within 1 to 3 s.
+INTERCEPT_MAX_SPEED = 1.5
+# The value is a speed in m/s and the reward manager multiplies by the step
+# time. A robot that crosses 0.8 m at 1.5 m/s earns about 4 per ball. A miss
+# costs about 10 (BALL_MISS_PENALTY_WEIGHT).
+INTERCEPT_REWARD_WEIGHT = 4.0
+
 # --- Privileged targets of the auxiliary head (training only) --------------
 # Observation group that the policy never sees. AMPPPO reads it as the
 # targets of the auxiliary state head (see rsl_rl/modules/aux_head.py).
@@ -675,6 +698,22 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.rewards["ball_missed"] = RewardTermCfg(
     func=amp_mdp.ball_missed_penalty,
     weight=BALL_MISS_PENALTY_WEIGHT,
+  )
+  # Reward for moving toward the path of a fast shot ball (see
+  # INTERCEPT_* constants). It is zero for static balls, so it has no effect
+  # before the shot ball curriculum starts.
+  cfg.rewards["intercept_path"] = RewardTermCfg(
+    func=amp_mdp.intercept_path_reward,
+    weight=INTERCEPT_REWARD_WEIGHT,
+    params={
+      "object_cfg": SceneEntityCfg(BALL_NAME),
+      "anchor_cfg": SceneEntityCfg("robot", body_names=(ANCHOR_NAME,)),
+      "min_ball_speed": INTERCEPT_MIN_BALL_SPEED,
+      "min_along": INTERCEPT_MIN_ALONG,
+      "deadband": INTERCEPT_DEADBAND,
+      "ramp": INTERCEPT_RAMP,
+      "max_speed": INTERCEPT_MAX_SPEED,
+    },
   )
   # Small penalty for foot sliding while grounded. mdp.feet_slip (mjlab base,
   # used by the locomotion task) gates this on a velocity command's magnitude;

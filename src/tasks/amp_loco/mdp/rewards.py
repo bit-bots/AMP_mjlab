@@ -304,6 +304,100 @@ def ball_missed_penalty(env: ManagerBasedRlEnv) -> torch.Tensor:
   return missed.float()
 
 
+def ball_path_geometry(
+  robot_xy: torch.Tensor, ball_xy: torch.Tensor, ball_vel_xy: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Position of the robot relative to the straight path of a rolling ball.
+
+  All inputs are world xy tensors of shape (N, 2). The path is the line through
+  the ball position along the ball velocity. Returns:
+
+  - ``along`` (N,): distance (m) from the ball to the point on the path next to
+    the robot, along the ball velocity. It is positive while the ball has not
+    reached that point.
+  - ``dist`` (N,): distance (m) from the robot to the path.
+  - ``to_path`` (N, 2): unit vector from the robot to the closest point on the
+    path. It is zero if the robot is on the path.
+  """
+  speed = torch.norm(ball_vel_xy, dim=-1, keepdim=True)
+  direction = ball_vel_xy / torch.clamp(speed, min=1e-6)
+  rel = robot_xy - ball_xy
+  along = (rel * direction).sum(dim=-1)
+  perp = rel - along.unsqueeze(-1) * direction
+  dist = torch.norm(perp, dim=-1)
+  to_path = -perp / torch.clamp(dist, min=1e-6).unsqueeze(-1)
+  return along, dist, to_path
+
+
+def intercept_path_reward_from_state(
+  robot_xy: torch.Tensor,
+  robot_vel_xy: torch.Tensor,
+  ball_xy: torch.Tensor,
+  ball_vel_xy: torch.Tensor,
+  active: torch.Tensor,
+  min_along: float,
+  deadband: float,
+  ramp: float,
+  max_speed: float,
+) -> torch.Tensor:
+  """Pure tensor part of ``intercept_path_reward``. See there."""
+  along, dist, to_path = ball_path_geometry(robot_xy, ball_xy, ball_vel_xy)
+  # Speed of the robot toward the path (m/s). Negative if it moves away.
+  v_toward = (robot_vel_xy * to_path).sum(dim=-1)
+  # Speed that is paid: zero in the lane (dist <= deadband), then up to
+  # max_speed at ``ramp`` m outside of the lane.
+  paid_speed = max_speed * torch.clamp((dist - deadband) / ramp, 0.0, 1.0)
+  reward = torch.clamp(torch.minimum(v_toward, paid_speed), min=-max_speed)
+  # No reward and no penalty in the lane, and no reward after the ball passed.
+  valid = active & (along > min_along) & (dist > deadband)
+  return torch.where(valid, reward, torch.zeros_like(reward))
+
+
+def intercept_path_reward(
+  env: ManagerBasedRlEnv,
+  object_cfg: SceneEntityCfg,
+  anchor_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=()),
+  min_ball_speed: float = 1.0,
+  min_along: float = 0.3,
+  deadband: float = 0.2,
+  ramp: float = 0.6,
+  max_speed: float = 1.5,
+) -> torch.Tensor:
+  """Reward the robot for moving toward the path of a fast shot ball.
+
+  Active only while the ball of this life was shot at the robot
+  (``env.ball_is_shot``), has no foot touch yet, rolls faster than
+  ``min_ball_speed`` (m/s) and has not yet reached the robot (the robot is more
+  than ``min_along`` m ahead of the ball along its velocity). The goal is a
+  line and not a point: the robot is paid for the speed of its anchor
+  perpendicular to the ball path, toward the path, as in
+  ``move_along_approach_field``. reward = ``min(v_toward, paid_speed)``, with
+  ``paid_speed`` zero at ``deadband`` m from the path and ``max_speed`` at
+  ``ramp`` m further out. Motion away from the path gives a negative value
+  (down to ``-max_speed``). Inside the lane the reward is zero.
+  """
+  robot: Entity = env.scene[anchor_cfg.name]
+  ball: Entity = env.scene[object_cfg.name]
+  is_shot = getattr(env, "ball_is_shot", None)
+  if is_shot is None:
+    return torch.zeros(env.num_envs, device=env.device)
+  ball_vel = ball.data.root_link_lin_vel_w[:, :2]
+  fast = torch.norm(ball_vel, dim=-1) > min_ball_speed
+  active = is_shot & ~env.ball_touched & fast
+  body = anchor_cfg.body_ids[0]
+  return intercept_path_reward_from_state(
+    robot.data.body_link_pos_w[:, body, :2],
+    robot.data.body_link_lin_vel_w[:, body, :2],
+    ball.data.root_link_pos_w[:, :2],
+    ball_vel,
+    active,
+    min_along,
+    deadband,
+    ramp,
+    max_speed,
+  )
+
+
 def _adaptive_foot_offset_b(
   env: ManagerBasedRlEnv,
   robot: Entity,
