@@ -129,6 +129,17 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
   if resume_path is not None:
     print(f"[INFO]: Loading model checkpoint from: {resume_path}")
     runner.load(str(resume_path))
+    # Step-count curricula (for example the shot ball ramp) read
+    # ``common_step_counter``. The checkpoint does not store it. Set it to the
+    # training step of the checkpoint, as scripts/play.py does, so that the
+    # curricula continue and do not restart at zero.
+    env.unwrapped.common_step_counter = (
+      runner.current_learning_iteration * cfg.agent.num_steps_per_env
+    )
+    print(
+      f"[INFO]: Resumed at iteration {runner.current_learning_iteration}, "
+      f"common_step_counter = {env.unwrapped.common_step_counter}"
+    )
 
   # Only write config files from rank 0 to avoid race conditions.
   if rank == 0:

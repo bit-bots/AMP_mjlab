@@ -317,9 +317,13 @@ INTERCEPT_RAMP = 0.6
 # because a shot ball arrives within 1 to 3 s.
 INTERCEPT_MAX_SPEED = 1.5
 # The value is a speed in m/s and the reward manager multiplies by the step
-# time. A robot that crosses 0.8 m at 1.5 m/s earns about 4 per ball. A miss
-# costs about 10 (BALL_MISS_PENALTY_WEIGHT).
-INTERCEPT_REWARD_WEIGHT = 4.0
+# time. A robot that crosses 0.8 m at 1.5 m/s earns about 4 per ball at weight
+# 4. A miss costs about 10 (BALL_MISS_PENALTY_WEIGHT).
+# History: 4.0 was too weak. In the run with weight 4, the logged value at
+# 38 % shot balls was 0.032 (per second of episode time), against -0.178 for
+# ball_missed and 9.9 for kick_impact. The policy did not use it. 20.0 makes
+# it about as large as the miss penalty at that stage.
+INTERCEPT_REWARD_WEIGHT = 20.0
 
 # --- Privileged targets of the auxiliary head (training only) --------------
 # Observation group that the policy never sees. AMPPPO reads it as the
