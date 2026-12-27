@@ -323,7 +323,12 @@ INTERCEPT_MAX_SPEED = 1.5
 # 38 % shot balls was 0.032 (per second of episode time), against -0.178 for
 # ball_missed and 9.9 for kick_impact. The policy did not use it. 20.0 makes
 # it about as large as the miss penalty at that stage.
-INTERCEPT_REWARD_WEIGHT = 20.0
+# Weight 20 also did not change the misses: up to iteration 8500 the miss
+# penalty and the kick values were the same as at weight 4. Weight 100 pays
+# 100 per metre moved toward the path, about 10 times a miss (10) for a
+# lunge of 1 m. Risk: the reward uses the torso velocity, and a fall costs
+# only about 4. Watch the fall share (bad_orientation, bad_base_height).
+INTERCEPT_REWARD_WEIGHT = 100.0
 
 # --- Privileged targets of the auxiliary head (training only) --------------
 # Observation group that the policy never sees. AMPPPO reads it as the
