@@ -113,6 +113,8 @@ Shot balls (`kick_env_cfg.py`, `BALL_SHOT_*`):
 
 - At each ball spawn, the ball is shot at the robot with probability `shot_prob`. Else it is static.
 - Curriculum: no shot balls up to iteration 3000. Then the share rises to 0.75 and the max arrival speed rises from 1 to 4 m/s at iteration 13000. The log shows `Curriculum/ball_shot_prob` and `Curriculum/ball_shot_speed`.
+- A shot ball gets a kick command of at least 1.5 m/s. A contact with a shot ball is a kick only if the ball is faster than 1 m/s when the foot leaves it. Else the robot must touch the ball again. Balls that spawned static keep the old rule.
+- The actor ball observation is frozen in 2 to 5 % of the steps (it keeps the previous value). There is no extra noise after a kick.
 - A shot ball that passes the robot untouched is a miss. It respawns, and the reward `ball_missed` gives a penalty.
 - The reward `intercept_path` (`INTERCEPT_*` constants, weight 0 now, thus off) pays the speed of the robot toward the straight path of the ball. It is active only for a shot ball that has no foot touch, rolls faster than 1 m/s and has not yet reached the robot. The paid speed is zero in a lane of 0.2 m half width around the path and rises to 1.5 m/s at 0.6 m further out. Moving away from the path gives a negative value. The goal is the line and not a point. The log shows `Episode_Reward/intercept_path`.
 

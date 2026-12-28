@@ -72,6 +72,11 @@ BALL_PUSH_DISTANCE_RANGE = (0.05, 2.0)
 # object_pos_b_noisy_delayed_world) and to the kick direction.
 BALL_OBS_MIN_LAG_STEPS = 2
 BALL_OBS_MAX_LAG_STEPS = 3
+# Frozen actor ball observation: probability per step to keep the previous value
+# exactly. Each env draws its probability from this range in each episode.
+BALL_OBS_FREEZE_PROB_RANGE = (0.02, 0.05)
+# The penalty for a foot that does not face the ball stops at this iteration.
+FOOT_ALIGNMENT_END_ITERATION = 3_500
 # The actor sees only the present step of each term. The GRU of the actor
 # (rsl_rl/modules/actor_critic_gru.py) keeps the past. The critic keeps a short
 # history for all terms (time-major). The mirror loss reads these numbers.
@@ -279,6 +284,11 @@ BALL_SHOT_ARRIVAL_SPEED_MIN = 0.5
 BALL_SHOT_ARRIVAL_SPEED_MAX_START = 1.0
 BALL_SHOT_ARRIVAL_SPEED_MAX_END = 4.0
 BALL_SHOT_MAX_LAUNCH_SPEED = 10.0
+# A shot ball gets no weak kick command: the target speed is at least this (m/s).
+BALL_SHOT_MIN_TARGET_SPEED = 1.5
+# A contact with a shot ball is a kick only if the ball is faster than this (m/s)
+# when the foot leaves it. Else the robot must touch the ball again.
+BALL_SHOT_KICK_MIN_SPEED = 1.0
 # Std (m) of the 2D Gaussian aim offset around the robot root position, as in
 # 6fcf003.
 BALL_SHOT_AIM_STD = 0.4
@@ -550,13 +560,8 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.observations["actor"].terms.pop("kick_state", None)
 
   # Actor-only ball position noise (critic keeps ground truth): models a noisy
-  # ball-tracking perception (e.g. vision) rather than perfect state. Jumps
-  # from 0.0175 m to 0.25 m std during the post-kick phase (env.kick_timer > 0) --
-  # the real robot's vision loses good track of the ball right after a fast
-  # kick (motion blur/high speed), not just a flat noise floor throughout.
-  # Overrides the clean copy from the loop above (can't use the generic
-  # per-term GaussianNoiseCfg here since the std needs to depend on
-  # per-env kick-phase state).
+  # ball-tracking perception (e.g. vision) rather than perfect state. The noise
+  # is the same before and after a kick.
   cfg.observations["critic"].history_length = CRITIC_HISTORY_STEPS
   cfg.observations["actor"].terms["ball_pos_b"] = ObservationTermCfg(
     func=amp_mdp.object_pos_b_noisy_delayed_world,
@@ -564,9 +569,7 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "object_cfg": SceneEntityCfg(BALL_NAME),
       "anchor_cfg": SceneEntityCfg("robot", body_names=(ANCHOR_NAME,)),
       "std": 0.0175,
-      "std_post_kick": 0.25,  # not used while post_kick_std_max is set
-      # After the kick, each episode draws its noise std uniformly from 0..0.3 m.
-      "post_kick_std_max": 0.3,
+      "std_post_kick": 0.0175,  # equal to std: no extra noise after a kick
       # Range/bearing noise stacked on top of the isotropic std above (see
       # object_pos_b_noisy docstring) -- NOT env.kick_dir_world, just the
       # ball's own local-frame position treated as polar coordinates.
@@ -575,6 +578,7 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "min_lag": BALL_OBS_MIN_LAG_STEPS,
       "max_lag": BALL_OBS_MAX_LAG_STEPS,
       "tanh_scale": BALL_POS_TANH_SCALE_M,
+      "freeze_prob_range": BALL_OBS_FREEZE_PROB_RANGE,
     },
   )
   # Actor-only noisy kick-direction observation: Gaussian noise on the
@@ -896,6 +900,7 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "shot_arrival_speed_max": BALL_SHOT_ARRIVAL_SPEED_MAX_START,
       "shot_aim_std": BALL_SHOT_AIM_STD,
       "shot_max_launch_speed": BALL_SHOT_MAX_LAUNCH_SPEED,
+      "shot_min_target_speed": BALL_SHOT_MIN_TARGET_SPEED,
     }
 
   cfg.events["reset_ball"] = EventTermCfg(
@@ -947,6 +952,7 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "right_ball_sensor_name": "r_foot_ball_contact",
       "left_ball_sensor_name": "l_foot_ball_contact",
       "miss_margin": BALL_MISS_MARGIN,
+      "shot_kick_min_speed": BALL_SHOT_KICK_MIN_SPEED,
       **_shot_params(),
     },
   )
@@ -1019,6 +1025,15 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     params={
       "reward_names": ["ball_kick_contact"],
       "step": 2000 * 24,
+      "scale": 0.0,
+    },
+  )
+  # The foot alignment penalty only helps to find the first side-foot kicks.
+  cfg.curriculum["drop_foot_alignment"] = CurriculumTermCfg(
+    func=amp_mdp.bump_reward_weight_at_step,
+    params={
+      "reward_names": ["foot_ball_alignment_right", "foot_ball_alignment_left"],
+      "step": FOOT_ALIGNMENT_END_ITERATION * 24,
       "scale": 0.0,
     },
   )

@@ -982,6 +982,15 @@ def kick_intensity_to_target_speed(intensity: torch.Tensor) -> torch.Tensor:
   return torch.where(intensity <= 0.5, slow, fast)
 
 
+def target_speed_to_kick_intensity(speed: float) -> float:
+  """Inverse of ``kick_intensity_to_target_speed`` for one speed (m/s)."""
+  if speed <= KICK_MIN_TARGET_SPEED:
+    return 0.0
+  if speed <= KICK_REFERENCE_SPEED:
+    return 0.5 * math.log(speed / KICK_MIN_TARGET_SPEED) / math.log(KICK_REFERENCE_SPEED / KICK_MIN_TARGET_SPEED)
+  return 1.0 - 2.0 / speed
+
+
 def foot_medial_alignment(
   foot_pos_xy: torch.Tensor,
   foot_quat: torch.Tensor,

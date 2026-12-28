@@ -223,6 +223,7 @@ def object_pos_b_noisy_delayed_world(
     min_lag: int = 0,
     max_lag: int = 5,
     tanh_scale: float | None = None,
+    freeze_prob_range: tuple[float, float] | None = None,
     **noise_kwargs,
 ) -> torch.Tensor:
     """Actor-only ball position: noisy (``object_pos_b_noisy``), delayed in the
@@ -241,6 +242,11 @@ def object_pos_b_noisy_delayed_world(
     turning robot would see a ball that is not where it really was. The
     delayed world position is kept in ``env.ball_obs_delayed_w`` (viewer ghost).
     The history is refilled with the current measurement after a reset.
+
+    ``freeze_prob_range``: frozen observations (a camera frame without a new
+    detection). Each env draws a probability from this range at the start of an
+    episode. In each step, the observation keeps its previous value exactly with
+    this probability. Several frozen steps can follow each other.
     """
     anchor: Entity = env.scene[anchor_cfg.name]
     anchor_pos_w = anchor.data.body_link_pos_w[:, anchor_cfg.body_ids[0]]
@@ -261,10 +267,23 @@ def object_pos_b_noisy_delayed_world(
 
     lag = torch.randint(min_lag, max_lag + 1, (pos_w.shape[0],), device=pos_w.device)
     delayed_w = hist[torch.arange(pos_w.shape[0], device=pos_w.device), lag]
-    env.ball_obs_delayed_w = delayed_w
     pos_b = quat_apply_inverse(anchor_quat_w, delayed_w - anchor_pos_w)
     if tanh_scale is not None:
         pos_b = tanh_scale * torch.tanh(pos_b / tanh_scale)
+    if freeze_prob_range is not None:
+        n, dev = pos_b.shape[0], pos_b.device
+        lo, hi = freeze_prob_range
+        if getattr(env, "_ball_obs_last", None) is None:
+            env._ball_obs_last, env._ball_obs_last_w = pos_b.clone(), delayed_w.clone()
+            env.ball_freeze_prob = lo + (hi - lo) * torch.rand(n, device=dev)
+        new_prob = lo + (hi - lo) * torch.rand(n, device=dev)
+        env.ball_freeze_prob = torch.where(fresh, new_prob, env.ball_freeze_prob)
+        frozen = (torch.rand(n, device=dev) < env.ball_freeze_prob) & ~fresh
+        pos_b = torch.where(frozen[:, None], env._ball_obs_last, pos_b)
+        delayed_w = torch.where(frozen[:, None], env._ball_obs_last_w, delayed_w)
+        env._ball_obs_last, env._ball_obs_last_w = pos_b.clone(), delayed_w.clone()
+        env.ball_obs_frozen = frozen
+    env.ball_obs_delayed_w = delayed_w
     return pos_b
 
 

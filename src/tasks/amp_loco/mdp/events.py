@@ -24,6 +24,7 @@ from src.tasks.amp_loco.mdp.rewards import (
     foot_medial_alignment,
     local_kick_dir_xy,
     select_kick_foot_is_left,
+    target_speed_to_kick_intensity,
 )
 from src.tasks.amp_loco.mdp.terminations import DelayedTerminationManager
 
@@ -401,6 +402,7 @@ def _place_ball_near_robot(
     shot_arrival_speed_max: float = 4.0,
     shot_aim_std: float = 0.4,
     shot_max_launch_speed: float = 10.0,
+    shot_min_target_speed: float = 0.0,
 ) -> None:
     """Spawn a new ball life for ``env_ids``.
 
@@ -415,6 +417,9 @@ def _place_ball_near_robot(
     friction and radius draw, so that slow balls on a high-friction draw also
     reach the robot. The launch speed is capped at ``shot_max_launch_speed``.
     Else the ball is static, as before.
+
+    The commanded kick of a shot ball has a target speed of at least
+    ``shot_min_target_speed`` (m/s, 0: no limit): no weak kicks for moving balls.
     """
     _ensure_ball_life_state(env)
     n = env_ids.shape[0]
@@ -507,7 +512,11 @@ def _place_ball_near_robot(
     # ...and a fresh commanded kick intensity for this life (kick_intensity_obs,
     # mdp/observations.py; kick_impact_reward, mdp/rewards.py).
     if hasattr(env, "kick_intensity"):
-        env.kick_intensity[env_ids] = sample_uniform(0.0, 1.0, (n,), device=env.device)
+        intensity = sample_uniform(0.0, 1.0, (n,), device=env.device)
+        if shot_min_target_speed > 0.0:
+            low = target_speed_to_kick_intensity(shot_min_target_speed)
+            intensity = torch.where(is_shot, low + (1.0 - low) * intensity, intensity)
+        env.kick_intensity[env_ids] = intensity
         # Color the ball by the new intent (linearly interpolated between
         # BALL_WEAK_RGBA at intensity=0 and BALL_STRONG_RGBA at intensity=1,
         # src/assets/objects/ball.py) -- a direct visual cue in the viewer,
@@ -694,6 +703,15 @@ class kick_contact_cycle:
     is never a miss. A missed ball respawns at once (new life, the episode
     continues) and ``env.ball_missed`` is True for that step, for the
     ``ball_missed_penalty`` reward.
+
+    Kick of a shot ball (``shot_kick_min_speed`` > 0): the contact counts as a
+    kick only if the ball is faster than this speed (m/s) in the first step
+    without foot contact after the contact. In the contact itself, a fast ball
+    still has its incoming speed. If the ball is slower (a stopped or trapped
+    ball), the state stays "kicking" and the robot must touch the ball again.
+    The style and the foot check use the last step with contact. This rule
+    applies for the full life of a shot ball, also after it came to rest. Balls
+    that spawned static keep the old rule.
     """
 
     def __init__(self, cfg, env: ManagerBasedRlEnv) -> None:
@@ -730,6 +748,9 @@ class kick_contact_cycle:
         env.kick_start_ball_xy = torch.zeros((env.num_envs, 2), device=env.device)
         self._min_ball_travel = cfg.params.get("min_ball_travel", 0.0)
         self._miss_margin = cfg.params.get("miss_margin", 1.0)
+        self._shot_kick_min_speed = cfg.params.get("shot_kick_min_speed", 0.0)
+        # A foot touched the shot ball and has not left it yet.
+        self._contact_open = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
         _ensure_ball_life_state(env)
 
     def reset(self, env_ids) -> None:
@@ -793,13 +814,14 @@ class kick_contact_cycle:
         left_ball_sensor_name: str = "l_foot_ball_contact",
         min_ball_travel: float = 0.0,
         miss_margin: float = 1.0,
+        shot_kick_min_speed: float = 0.0,
         **shot_params,
     ) -> None:
         del (
             env_ids, robot_cfg, ball_cfg, foot_body_names, medial_signs,
             impact_speed_threshold, window_s, dist_range, angle_range_deg, kick_dir_cone_deg,
             anchor_body_name, angle_threshold_deg, right_ball_sensor_name, left_ball_sensor_name,
-            min_ball_travel, miss_margin,
+            min_ball_travel, miss_margin, shot_kick_min_speed,
         )
         # The params are resolved one time in __init__. Only the shot params
         # (``shot_params``) are read here, because a curriculum changes them.
@@ -823,6 +845,20 @@ class kick_contact_cycle:
         env.ball_life_steps = env.ball_life_steps + 1
 
         idle = env.kick_timer == 0
+        touched_idle = kicked & idle
+        if self._shot_kick_min_speed > 0.0:
+            # Shot balls: decide when the foot leaves the ball (class docstring).
+            fresh = env.ball_life_steps <= 1
+            contact_open = self._contact_open & idle & env.ball_is_shot & ~fresh
+            released = contact_open & ~foot_touching
+            shot_kick = released & (ball_speed > self._shot_kick_min_speed)
+            self._contact_open = (contact_open | foot_touching) & idle & env.ball_is_shot & ~released
+            kicked = torch.where(env.ball_is_shot, shot_kick, kicked)
+            touched_idle = torch.where(env.ball_is_shot, foot_touching & idle, touched_idle)
+            # A contact that is no kick: both feet are free for the next contact.
+            no_kick = released & ~shot_kick
+            if hasattr(env, "ball_first_touch_foot"):
+                env.ball_first_touch_foot[no_kick] = -1
         # A shot ball that passed the robot untouched is a miss (see the class
         # docstring). The robot position is the current one.
         ball_xy = self._ball.data.root_link_pos_w[:, :2]
@@ -838,7 +874,8 @@ class kick_contact_cycle:
             new_contact, torch.full_like(env.kick_timer, self._window_steps), env.kick_timer
         )
 
-        if new_contact.any():
+        # Contact quality: at the contact. For a shot ball the kick starts later.
+        if touched_idle.any():
             # Foot-agnostic: score contact quality using whichever configured
             # foot is actually CLOSER to the ball right now, not a fixed one
             # -- so a kick with either foot gets its own alignment scored
@@ -857,9 +894,9 @@ class kick_contact_cycle:
             # alignment close to perfectly medial earns close to full credit, so
             # a proper side-foot kick pays much more than a glancing one.
             style = torch.clamp(align, 0.0, 1.0) ** 2
-            env.kick_style = torch.where(new_contact, style, env.kick_style)
+            env.kick_style = torch.where(touched_idle, style, env.kick_style)
             env.kick_start_ball_xy = torch.where(
-                new_contact.unsqueeze(-1), ball_pos, env.kick_start_ball_xy
+                touched_idle.unsqueeze(-1), ball_pos, env.kick_start_ball_xy
             )
 
             # Foot correctness: which foot ACTUALLY struck the ball (the same
@@ -878,7 +915,7 @@ class kick_contact_cycle:
                 ball_pos_b[:, :2], kick_dir_b, self._angle_threshold_deg
             )
             env.kick_foot_correct = torch.where(
-                new_contact, actual_is_left == desired_is_left, env.kick_foot_correct
+                touched_idle, actual_is_left == desired_is_left, env.kick_foot_correct
             )
 
         expiring = env.kick_timer == 1  # last active step of the window
