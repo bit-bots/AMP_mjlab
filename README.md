@@ -127,7 +127,7 @@ Actor with a GRU (`rsl_rl/modules/actor_critic_gru.py`):
 World head (training only, `rsl_rl/modules/aux_head.py`):
 
 - A linear layer on the trunk predicts the clean present state that the critic sees: all critic terms of one step (observation group `aux`), without the last action and the kick intensity, which the actor gets exactly. Nothing uses the prediction. For the terms that the robot senses (`KICK_WORLD_SENSED_TERMS`), the target is the correction (true value - sensor value). A loss of 1 then means no better than the sensor. The ball terms are masked if the ball is too far or new.
-- The loss is the masked MSE on normalized targets, weighted mean over the terms (`KICK_WORLD_TERM_WEIGHTS`). Its share of the gradient on the GRU, against the PPO surrogate, is 0.5 up to iteration 9000 and falls to 0.05 at iteration 24000. AMPPPO sets the loss coefficient for this share (`KICK_WORLD_LOSS_SHARE`, `KICK_WORLD_FADE_ITERATIONS` in `rl_cfg.py`).
+- The loss is the masked MSE on normalized targets, mean over the terms with equal weights (`aux_term_weights` can change them). Its share of the gradient on the GRU, against the PPO surrogate, is 0.5 up to iteration 9000 and falls to 0.05 at iteration 24000. AMPPPO sets the loss coefficient for this share (`KICK_WORLD_LOSS_SHARE`, `KICK_WORLD_FADE_ITERATIONS` in `rl_cfg.py`).
 - The log shows `Loss/aux`, `Loss/aux_<term>`, `Diag/aux_loss_coef`, `Diag/aux_share_wanted` and `Diag/aux_grad_share` (measured share).
 - The head is not part of the policy. The checkpoint keeps it under `aux_head_state_dict`.
 

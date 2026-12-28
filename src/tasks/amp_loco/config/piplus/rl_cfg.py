@@ -23,10 +23,6 @@ KICK_WORLD_FADE_ITERATIONS = (9_000, 24_000)
 KICK_WORLD_SENSED_TERMS = (
   "base_ang_vel", "projected_gravity", "joint_pos", "joint_vel", "ball_pos_b", "kick_dir_b",
 )
-# The noise of these two is new in each step and the value changes fast. A linear
-# filter over 16 steps removes only 18 % of the joint velocity error. Thus they
-# get a low weight.
-KICK_WORLD_TERM_WEIGHTS = {"joint_vel": 0.1, "base_ang_vel": 0.1}
 
 _MOTION_DATA_DIR = os.path.join(
   os.path.dirname(os.path.abspath(__file__)),
@@ -212,7 +208,6 @@ def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpSymmetricRunnerCfg:
     aux_fade_iterations=KICK_WORLD_FADE_ITERATIONS,
     aux_residual_terms=KICK_WORLD_SENSED_TERMS,
     aux_residual_tanh={"ball_pos_b": BALL_POS_TANH_SCALE_M},
-    aux_term_weights=dict(KICK_WORLD_TERM_WEIGHTS),
     aux_obs_group=AUX_OBS_GROUP,
   )
   fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
