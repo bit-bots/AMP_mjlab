@@ -26,11 +26,53 @@ import torch.nn as nn
 MASK_SUFFIX = "valid"
 
 
+class SensorResidual:
+    """Changes targets that the robot also senses into corrections.
+
+    For such a term the target is (true value - present sensor value). Then a
+    prediction of zero is as good as the sensor, and the normalization scales the
+    loss with the size of the sensor error and not with the range of the value.
+
+    ``terms``: name, slice in the aux observation, slice in the raw actor
+    observation, tanh scale (0: none; s: the sensor value is s * tanh(x / s)).
+    """
+
+    def __init__(self, terms: list[tuple[str, slice, slice, float]]):
+        self.terms = terms
+
+    @staticmethod
+    def _sensor(obs: torch.Tensor, columns: slice, scale: float) -> torch.Tensor:
+        value = obs[..., columns]
+        if scale > 0.0:
+            value = scale * torch.atanh((value / scale).clamp(-0.99999, 0.99999))
+        return value
+
+    def to_correction(self, aux_obs: torch.Tensor, raw_obs: torch.Tensor) -> torch.Tensor:
+        out = aux_obs.clone()
+        for _, target, sensor, scale in self.terms:
+            out[..., target] -= self._sensor(raw_obs, sensor, scale)
+        return out
+
+    def to_value(self, name: str, correction: torch.Tensor, raw_obs: torch.Tensor) -> torch.Tensor:
+        """True value from the predicted correction of one term (other terms: no change)."""
+        for term, _, sensor, scale in self.terms:
+            if term == name:
+                return correction + self._sensor(raw_obs, sensor, scale)
+        return correction
+
+
 class AuxStateHead(nn.Module):
     """Linear head with per-dimension running normalization of the targets."""
 
-    def __init__(self, num_features: int, term_dims: list[tuple[str, int]], min_std: float = 1e-2):
+    def __init__(
+        self,
+        num_features: int,
+        term_dims: list[tuple[str, int]],
+        min_std: float = 1e-2,
+        term_weights: dict[str, float] | None = None,
+    ):
         super().__init__()
+        self.term_weights = dict(term_weights or {})  # default weight 1
         self.term_dims = [(str(n), int(d)) for n, d in term_dims]
         # Column slices of the target and of the mask terms in the env group.
         self.target_terms: list[tuple[str, int, int]] = []
@@ -115,15 +157,16 @@ class AuxStateHead(nn.Module):
     def loss(self, features: torch.Tensor, aux_obs: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Masked MSE on normalized targets.
 
-        Returns the total loss (the mean of the per-term losses, so each term
-        has the same weight) and the loss of each term.
+        Returns the total loss (the weighted mean of the per-term losses, see
+        ``term_weights``) and the loss of each term.
         """
         targets, mask = self.split(aux_obs)
         err = (self.forward(features) - self.normalize(targets)) ** 2 * mask
         parts: dict[str, torch.Tensor] = {}
         for name, s, e in self._target_cols():
             parts[name] = err[:, s:e].sum() / mask[:, s:e].sum().clamp(min=1.0)
-        total = torch.stack(list(parts.values())).mean()
+        weights = [self.term_weights.get(name, 1.0) for name in parts]
+        total = sum(w * part for w, part in zip(weights, parts.values())) / sum(weights)
         return total, parts
 
     def _target_cols(self) -> list[tuple[str, int, int]]:

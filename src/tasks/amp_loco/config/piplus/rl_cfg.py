@@ -9,7 +9,7 @@ from mjlab.rl import RslRlModelCfg, RslRlPpoAlgorithmCfg
 
 from src.tasks.amp_loco.config.g1.rl_cfg import RslRlAmpRunnerCfg
 from src.tasks.amp_loco.config.piplus.env_cfgs import AMP_BODY_NAMES, ANCHOR_NAME
-from src.tasks.amp_loco.config.piplus.kick_env_cfg import AUX_OBS_GROUP
+from src.tasks.amp_loco.config.piplus.kick_env_cfg import AUX_OBS_GROUP, BALL_POS_TANH_SCALE_M
 
 # World head: share of its loss in the gradient on the GRU, against the PPO
 # surrogate. 0.5: both train the GRU equally. AMPPPO sets the loss coefficient
@@ -18,6 +18,15 @@ from src.tasks.amp_loco.config.piplus.kick_env_cfg import AUX_OBS_GROUP
 # second iteration.
 KICK_WORLD_LOSS_SHARE = (0.5, 0.05)
 KICK_WORLD_FADE_ITERATIONS = (9_000, 24_000)
+# The robot senses these terms with noise, delay or bias. The head predicts the
+# correction of the sensor. All other terms are predicted directly.
+KICK_WORLD_SENSED_TERMS = (
+  "base_ang_vel", "projected_gravity", "joint_pos", "joint_vel", "ball_pos_b", "kick_dir_b",
+)
+# The noise of these two is new in each step and the value changes fast. A linear
+# filter over 16 steps removes only 18 % of the joint velocity error. Thus they
+# get a low weight.
+KICK_WORLD_TERM_WEIGHTS = {"joint_vel": 0.1, "base_ang_vel": 0.1}
 
 _MOTION_DATA_DIR = os.path.join(
   os.path.dirname(os.path.abspath(__file__)),
@@ -129,6 +138,11 @@ class RslRlAmpPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
   # None: aux_loss_coef stays constant.
   aux_loss_share: tuple[float, float] | None = None
   aux_fade_iterations: tuple[int, int] = (0, 1)
+  # Terms for which the aux target is (true value - sensor value), their tanh
+  # scale in the actor observation, and the loss weights (default 1).
+  aux_residual_terms: tuple[str, ...] = ()
+  aux_residual_tanh: dict[str, float] = field(default_factory=dict)
+  aux_term_weights: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -196,6 +210,9 @@ def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpSymmetricRunnerCfg:
     aux_loss_coef=1.0,
     aux_loss_share=KICK_WORLD_LOSS_SHARE,
     aux_fade_iterations=KICK_WORLD_FADE_ITERATIONS,
+    aux_residual_terms=KICK_WORLD_SENSED_TERMS,
+    aux_residual_tanh={"ball_pos_b": BALL_POS_TANH_SCALE_M},
+    aux_term_weights=dict(KICK_WORLD_TERM_WEIGHTS),
     aux_obs_group=AUX_OBS_GROUP,
   )
   fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}

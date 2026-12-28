@@ -8,7 +8,7 @@ Layers of the actor::
 
     obs -> GRU -> [GRU output, obs] -> trunk -> actor MLP -> action mean
                                          |
-                                         +-> world head (rsl_rl/modules/aux_head.py)
+                                         +-> [trunk, obs] -> world head (rsl_rl/modules/aux_head.py)
 
 Training: each sequence has the steps of the last rollout (context) and of the
 present rollout. The losses use only the present rollout. The gradient goes back
@@ -61,7 +61,7 @@ class ActorCriticGRU(ActorCritic):
     ):
         super().__init__(trunk_dim, num_critic_obs, num_actions, activation=activation, **kwargs)
         self.num_actor_obs = num_actor_obs
-        self.feature_dim = trunk_dim
+        self.feature_dim = trunk_dim + num_actor_obs  # input of the world head
         self.rnn = nn.GRU(num_actor_obs, rnn_hidden_dim)
         self.initial_state = nn.Parameter(torch.zeros(rnn_hidden_dim))
         self.trunk = nn.Sequential(
@@ -69,7 +69,9 @@ class ActorCriticGRU(ActorCritic):
         )
         # Function (N, D) -> (N, D). The algorithm sets it if it uses symmetry.
         self.mirror_obs_fn = None
-        self.last_features: torch.Tensor | None = None  # trunk output of the last pass
+        # Input of the world head in the last pass: trunk output and observation. With
+        # the sensor values at the head, the trunk can hold the clean estimate itself.
+        self.last_features: torch.Tensor | None = None
         self._state: torch.Tensor | None = None  # (A, N, H)
         self._fresh: torch.Tensor | None = None  # (N,)
         self._play_state: torch.Tensor | None = None  # (N, H)
@@ -106,8 +108,9 @@ class ActorCriticGRU(ActorCritic):
 
     # -- Forward -------------------------------------------------------------
     def _features(self, rnn_out: torch.Tensor, obs: torch.Tensor) -> torch.Tensor:
-        self.last_features = self.trunk(torch.cat([rnn_out, obs], dim=-1))
-        return self.last_features
+        trunk = self.trunk(torch.cat([rnn_out, obs], dim=-1))
+        self.last_features = torch.cat([trunk, obs], dim=-1)
+        return trunk
 
     def _run_sequence(self, obs: torch.Tensor, seq: SequenceBatch) -> torch.Tensor:
         """GRU output for flat samples (A * T * n, D), copies first, then time."""

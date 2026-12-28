@@ -83,6 +83,9 @@ class AuxVizViewer(P.ViserPlayViewer):
       true, mask = head.split(obs["aux"])
 
     cols = {name: (s, e) for name, s, e in head._target_cols()}
+    # The head predicts the correction of the sensed ball position.
+    s, e = cols["ball_pos_b"]
+    pred[:, s:e] = runner.aux_residual.to_value("ball_pos_b", pred[:, s:e], obs["actor"])
     robot = uw.scene["robot"]
     body_ids, _ = robot.find_bodies("torso_link")
     pos_w = robot.data.body_link_pos_w[idx, body_ids[0]]

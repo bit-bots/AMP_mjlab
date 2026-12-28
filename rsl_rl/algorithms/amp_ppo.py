@@ -75,6 +75,10 @@ class AMPPPO:
         # None: aux_loss_coef stays constant.
         aux_loss_share: tuple[float, float] | None = None,
         aux_fade_iterations: tuple[int, int] = (0, 1),
+        aux_term_weights: dict[str, float] | None = None,
+        # The runner uses these two (see SensorResidual in aux_head.py).
+        aux_residual_terms: tuple[str, ...] = (),
+        aux_residual_tanh: dict[str, float] | None = None,
         aux_obs_group: str = "aux",
         # (term name, dim) of the aux observation group. The runner fills it in.
         aux_term_dims: list | None = None,
@@ -166,7 +170,7 @@ class AMPPPO:
             if self.policy.is_recurrent:
                 raise ValueError("The auxiliary state head supports only feed-forward policies.")
             feature_dim = self.policy.feature_dim if self.policy.is_sequence else actor_feature_dim(self.policy)
-            self.aux_head = AuxStateHead(feature_dim, aux_term_dims).to(self.device)
+            self.aux_head = AuxStateHead(feature_dim, aux_term_dims, term_weights=aux_term_weights).to(self.device)
             params.append({"params": self.aux_head.parameters(), "name": "aux_head"})
         self.optimizer = optim.Adam(params, lr=learning_rate)
         # Create rollout storage
@@ -751,7 +755,9 @@ class AMPPPO:
             self.aux_grad_ratio = ratio if old is None else 0.95 * old + 0.05 * ratio
         if self.aux_loss_share is not None and self.aux_grad_ratio is not None:
             share = self.aux_share_now
-            self.aux_loss_coef = min(share / (1.0 - share) * self.aux_grad_ratio, 1.0)
+            # The limit is only a guard. A limit of 1 made the share fall below the
+            # wanted value when the head became good.
+            self.aux_loss_coef = min(share / (1.0 - share) * self.aux_grad_ratio, 50.0)
         return self.aux_loss_coef * aux / (self.aux_loss_coef * aux + rl + 1e-12)
 
     def set_iteration(self, iteration: int):

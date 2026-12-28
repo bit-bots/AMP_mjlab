@@ -330,6 +330,8 @@ INTERCEPT_REWARD_WEIGHT = 0.0
 # Observation group that the policy never sees. AMPPPO reads it as the
 # targets of the auxiliary state head (see rsl_rl/modules/aux_head.py).
 AUX_OBS_GROUP = "aux"
+# Critic terms that the actor observes without noise or delay: no target.
+WORLD_EXACT_TERMS = ("actions", "kick_intensity")
 # The ball targets are masked out if the ball is farther than this (m) from
 # the torso, or if the ball spawned less than AUX_BALL_MIN_LIFE_STEPS steps
 # ago (the delayed actor observation can still show the old ball).
@@ -590,6 +592,14 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     delay_max_lag=BALL_OBS_MAX_LAG_STEPS,
   )
 
+  # The encoder bias (event "encoder_bias") shifts the motor target. The actor
+  # must also read the biased joint angle, as on the real robot. The critic keeps
+  # the true angle.
+  _term = cfg.observations["actor"].terms["joint_pos"]
+  cfg.observations["actor"].terms["joint_pos"] = dataclasses.replace(
+    _term, params={**_term.params, "biased": True}
+  )
+
   # Per-term history of the actor (after the last change of an actor term).
   _set_actor_term_history(cfg.observations["actor"])
 
@@ -601,10 +611,11 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   # or new (naming rule of AuxStateHead).
   _ball = SceneEntityCfg(BALL_NAME)
   _anchor = SceneEntityCfg("robot", body_names=(ANCHOR_NAME,))
+  # Terms that the actor gets exactly are left out.
   world_terms = {
     name: copy.deepcopy(term)
     for name, term in cfg.observations["critic"].terms.items()
-    if term is not None
+    if term is not None and name not in WORLD_EXACT_TERMS
   }
   world_terms["ball_valid"] = ObservationTermCfg(
     func=amp_mdp.aux_ball_valid,

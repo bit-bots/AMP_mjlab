@@ -37,6 +37,7 @@ from rsl_rl.modules import (
     StudentTeacher,
     StudentTeacherRecurrent,
 )
+from rsl_rl.modules.aux_head import SensorResidual
 from rsl_rl.utils import AMPLoader, Normalizer, store_code_state
 from rsl_rl.utils.obs_diagnostics import ObsDiagnostics
 
@@ -173,9 +174,13 @@ class AmpOnPolicyRunner:
         # Auxiliary state head (training only): give the term layout of the aux
         # observation group to the algorithm. No group or coefficient 0: no head.
         self.aux_obs_group = alg_kwargs.get("aux_obs_group", "aux")
+        self.aux_residual = SensorResidual([])
         if alg_kwargs.get("aux_loss_coef", 0.0) > 0.0:
             if self.aux_obs_group in extras["observations"]:
                 alg_kwargs["aux_term_dims"] = self._aux_term_dims(self.aux_obs_group)
+                self.aux_residual = self._sensor_residual(
+                    alg_kwargs.get("aux_residual_terms") or (), alg_kwargs.get("aux_residual_tanh") or {}
+                )
             else:
                 print(f"[AMPPPO] aux_loss_coef > 0, but the env has no '{self.aux_obs_group}' group: aux head off.")
 
@@ -321,6 +326,8 @@ class AmpOnPolicyRunner:
         obs, privileged_obs, amp_obs = obs.to(self.device), privileged_obs.to(self.device), amp_obs.to(self.device)
         use_aux = self.alg.aux_head is not None
         aux_obs = extras["observations"][self.aux_obs_group].to(self.device) if use_aux else None
+        if use_aux:
+            aux_obs = self.aux_residual.to_correction(aux_obs, obs)
         self.train_mode()  # switch to train mode (for dropout for example)
 
         # Book keeping
@@ -360,7 +367,10 @@ class AmpOnPolicyRunner:
                     obs, rewards, dones, infos = _unpack_step(*self.env.step(actions.to(self.env.device)))
                     next_amp_obs = infos["observations"]["amp"]
                     if use_aux:
-                        aux_obs = infos["observations"][self.aux_obs_group].to(self.device)
+                        # obs is still the raw observation of the same step here.
+                        aux_obs = self.aux_residual.to_correction(
+                            infos["observations"][self.aux_obs_group].to(self.device), obs.to(self.device)
+                        )
                     # Move to device
                     obs, rewards, dones, next_amp_obs = (
                         obs.to(self.device),
@@ -703,6 +713,26 @@ class AmpOnPolicyRunner:
         if resumed_training:
             self.current_learning_iteration = loaded_dict["iter"]
         return loaded_dict["infos"]
+
+    def _sensor_residual(self, names, tanh_scales: dict) -> SensorResidual:
+        """Find the columns of the sensed terms in the aux and actor groups."""
+
+        def columns(group):
+            out, start = {}, 0
+            for name, dim in self._aux_term_dims(group):
+                out[name] = slice(start, start + dim)
+                start += dim
+            return out
+
+        actor_group = "actor" if "actor" in self.env.unwrapped.observation_manager.active_terms else "policy"
+        aux, actor = columns(self.aux_obs_group), columns(actor_group)
+        terms = []
+        for name in names:
+            if aux[name].stop - aux[name].start != actor[name].stop - actor[name].start:
+                raise ValueError(f"Sensed term '{name}' must have the same size in both groups (no history).")
+            terms.append((name, aux[name], actor[name], float(tanh_scales.get(name, 0.0))))
+        print(f"[AMPPPO] the world head predicts corrections of the sensor for: {[t[0] for t in terms]}")
+        return SensorResidual(terms)
 
     def _aux_term_dims(self, group: str) -> list[tuple[str, int]]:
         """(term name, flat dim) of an observation group of the env."""

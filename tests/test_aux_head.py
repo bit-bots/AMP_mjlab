@@ -6,7 +6,7 @@ Run: PYTHONPATH=. .venv/bin/python tests/test_aux_head.py (or with pytest)
 import torch
 
 from rsl_rl.modules import ActorCritic
-from rsl_rl.modules.aux_head import AuxStateHead, actor_feature_dim, actor_features
+from rsl_rl.modules.aux_head import AuxStateHead, SensorResidual, actor_feature_dim, actor_features
 
 TERMS = [("ball_pos_b", 3), ("ball_lin_vel_b", 3), ("base_lin_vel", 3), ("ball_valid", 1)]
 
@@ -26,6 +26,21 @@ def test_split_and_mask():
   # Ball terms follow "ball_valid", the base velocity is always valid.
   assert mask[0].tolist() == [1.0] * 9
   assert mask[1].tolist() == [0.0] * 6 + [1.0] * 3
+
+
+def test_sensor_residual_and_weights():
+  residual = SensorResidual([("a", slice(0, 2), slice(3, 5), 0.0), ("b", slice(4, 5), slice(0, 1), 3.0)])
+  true, obs = torch.randn(6, 5), torch.randn(6, 7)
+  obs[:, 0] = 3.0 * torch.tanh((true[:, 4] + 0.2) / 3.0)
+  out = residual.to_correction(true, obs)
+  assert torch.allclose(out[:, :2], true[:, :2] - obs[:, 3:5])
+  assert torch.allclose(out[:, 4], torch.full((6,), -0.2), atol=1e-4)
+  assert torch.equal(out[:, 2:4], true[:, 2:4])  # other terms do not change
+  assert torch.allclose(residual.to_value("b", out[:, 4:5], obs), true[:, 4:5], atol=1e-4)
+  assert torch.equal(residual.to_value("c", out[:, 2:3], obs), out[:, 2:3])
+  head = AuxStateHead(4, [("a", 1), ("b", 1)], term_weights={"b": 0.25})
+  total, parts = head.loss(torch.zeros(1, 4), torch.tensor([[2.0, 4.0]]))
+  assert torch.isclose(total, (parts["a"] + 0.25 * parts["b"]) / 1.25)
 
 
 def test_running_normalization_uses_valid_samples_only():
