@@ -72,23 +72,17 @@ BALL_PUSH_DISTANCE_RANGE = (0.05, 2.0)
 # object_pos_b_noisy_delayed_world) and to the kick direction.
 BALL_OBS_MIN_LAG_STEPS = 2
 BALL_OBS_MAX_LAG_STEPS = 3
-# Observation history of the actor, in control steps of 0.02 s. Each actor
-# term has its own history (term-major layout, see _set_actor_term_history):
-#   - the ball position: BALL_HISTORY_STEPS (50 steps = 1 s). A separate
-#     transformer encoder in the actor reads it (rl_cfg.py),
-#   - all other actor terms: ACTOR_PROPRIO_HISTORY_STEPS (the short history of
-#     the dense actor before the long history).
-# The critic keeps a short history for all terms (time-major). The mirror
-# loss and the actor encoder read these numbers.
-BALL_HISTORY_TERM = "ball_pos_b"
-BALL_HISTORY_STEPS = 50
-ACTOR_PROPRIO_HISTORY_STEPS = 4
+# The actor sees only the present step of each term. The GRU of the actor
+# (rsl_rl/modules/actor_critic_gru.py) keeps the past. The critic keeps a short
+# history for all terms (time-major). The mirror loss reads these numbers.
+ACTOR_HISTORY_STEPS = 1
 CRITIC_HISTORY_STEPS = 4
 
 
 def actor_term_history_steps(term_name: str) -> int:
   """History length (control steps) of an actor observation term."""
-  return BALL_HISTORY_STEPS if term_name == BALL_HISTORY_TERM else ACTOR_PROPRIO_HISTORY_STEPS
+  del term_name  # all terms have the same length
+  return ACTOR_HISTORY_STEPS
 
 
 def _set_actor_term_history(group: ObservationGroupCfg) -> None:
@@ -328,7 +322,9 @@ INTERCEPT_MAX_SPEED = 1.5
 # 100 per metre moved toward the path, about 10 times a miss (10) for a
 # lunge of 1 m. Risk: the reward uses the torso velocity, and a fall costs
 # only about 4. Watch the fall share (bad_orientation, bad_base_height).
-INTERCEPT_REWARD_WEIGHT = 100.0
+# Off since the GRU actor: weight 100 gave 34 % fewer misses, but a weaker and
+# less precise kick. The moving balls and the miss penalty stay.
+INTERCEPT_REWARD_WEIGHT = 0.0
 
 # --- Privileged targets of the auxiliary head (training only) --------------
 # Observation group that the policy never sees. AMPPPO reads it as the
@@ -597,39 +593,30 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   # Per-term history of the actor (after the last change of an actor term).
   _set_actor_term_history(cfg.observations["actor"])
 
-  # --- Privileged targets of the auxiliary state head (training only) ------
-  # The policy and the critic do not see this group. AMPPPO uses it as the
-  # regression target of a head on the last hidden layer of the actor (see
-  # rsl_rl/modules/aux_head.py). No noise, no delay, no history: the targets
-  # are the true present state. The term "ball_valid" masks the terms with the
-  # prefix "ball_" (naming rule of AuxStateHead). All vectors are polar
-  # vectors in the torso (ball terms) or IMU (base velocity) frame.
+  # --- Targets of the world head (training only) ---------------------------
+  # The clean present state that the critic sees: all critic terms without
+  # history. AMPPPO trains a linear head on the actor to predict it (see
+  # rsl_rl/modules/aux_head.py). The policy does not see this group. The term
+  # "ball_valid" masks the terms with the prefix "ball_" if the ball is too far
+  # or new (naming rule of AuxStateHead).
   _ball = SceneEntityCfg(BALL_NAME)
   _anchor = SceneEntityCfg("robot", body_names=(ANCHOR_NAME,))
-  cfg.observations[AUX_OBS_GROUP] = ObservationGroupCfg(
-    terms={
-      "ball_pos_b": ObservationTermCfg(
-        func=amp_mdp.aux_ball_pos_b,
-        params={"object_cfg": _ball, "anchor_cfg": _anchor, "horizon_s": 0.0},
-      ),
-      "ball_lin_vel_b": ObservationTermCfg(
-        func=amp_mdp.object_lin_vel_b,
-        params={"object_cfg": _ball, "anchor_cfg": _anchor},
-      ),
-      # A copy of the critic term (base-frame velocimeter, no noise).
-      "base_lin_vel": copy.deepcopy(cfg.observations["critic"].terms["base_lin_vel"]),
-      "ball_valid": ObservationTermCfg(
-        func=amp_mdp.aux_ball_valid,
-        params={
-          "object_cfg": _ball,
-          "anchor_cfg": _anchor,
-          "max_dist": AUX_BALL_MAX_DIST_M,
-          "min_life_steps": AUX_BALL_MIN_LIFE_STEPS,
-        },
-      ),
+  world_terms = {
+    name: copy.deepcopy(term)
+    for name, term in cfg.observations["critic"].terms.items()
+    if term is not None
+  }
+  world_terms["ball_valid"] = ObservationTermCfg(
+    func=amp_mdp.aux_ball_valid,
+    params={
+      "object_cfg": _ball,
+      "anchor_cfg": _anchor,
+      "max_dist": AUX_BALL_MAX_DIST_M,
+      "min_life_steps": AUX_BALL_MIN_LIFE_STEPS,
     },
-    concatenate_terms=True,
-    enable_corruption=False,
+  )
+  cfg.observations[AUX_OBS_GROUP] = ObservationGroupCfg(
+    terms=world_terms, concatenate_terms=True, enable_corruption=False
   )
 
   # --- Drop velocity-tracking rewards; add ball-approach + kick rewards ----
@@ -711,19 +698,20 @@ def piplus_amp_kick_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   # Reward for moving toward the path of a fast shot ball (see
   # INTERCEPT_* constants). It is zero for static balls, so it has no effect
   # before the shot ball curriculum starts.
-  cfg.rewards["intercept_path"] = RewardTermCfg(
-    func=amp_mdp.intercept_path_reward,
-    weight=INTERCEPT_REWARD_WEIGHT,
-    params={
-      "object_cfg": SceneEntityCfg(BALL_NAME),
-      "anchor_cfg": SceneEntityCfg("robot", body_names=(ANCHOR_NAME,)),
-      "min_ball_speed": INTERCEPT_MIN_BALL_SPEED,
-      "min_along": INTERCEPT_MIN_ALONG,
-      "deadband": INTERCEPT_DEADBAND,
-      "ramp": INTERCEPT_RAMP,
-      "max_speed": INTERCEPT_MAX_SPEED,
-    },
-  )
+  if INTERCEPT_REWARD_WEIGHT != 0.0:
+    cfg.rewards["intercept_path"] = RewardTermCfg(
+      func=amp_mdp.intercept_path_reward,
+      weight=INTERCEPT_REWARD_WEIGHT,
+      params={
+        "object_cfg": SceneEntityCfg(BALL_NAME),
+        "anchor_cfg": SceneEntityCfg("robot", body_names=(ANCHOR_NAME,)),
+        "min_ball_speed": INTERCEPT_MIN_BALL_SPEED,
+        "min_along": INTERCEPT_MIN_ALONG,
+        "deadband": INTERCEPT_DEADBAND,
+        "ramp": INTERCEPT_RAMP,
+        "max_speed": INTERCEPT_MAX_SPEED,
+      },
+    )
   # Small penalty for foot sliding while grounded. mdp.feet_slip (mjlab base,
   # used by the locomotion task) gates this on a velocity command's magnitude;
   # the kick task has none, so this is the unconditional variant.

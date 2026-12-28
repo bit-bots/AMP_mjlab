@@ -37,6 +37,23 @@ class _OnnxPolicyWrapper(torch.nn.Module):
     return self.actor_critic.act_inference(obs)
 
 
+class _OnnxGruPolicyWrapper(torch.nn.Module):
+  """One step of the GRU actor. Inputs: raw obs (N, D), state_in (N, H).
+  Outputs: actions, state_out, state_init. At the start of an episode, give
+  state_init as state_in. After that, give the last state_out."""
+
+  def __init__(self, actor_critic, obs_normalizer=None):
+    super().__init__()
+    self.actor_critic = actor_critic
+    self.obs_normalizer = obs_normalizer
+
+  def forward(self, obs, state_in):
+    if self.obs_normalizer is not None:
+      obs = self.obs_normalizer(obs)
+    actions, state_out = self.actor_critic.inference_step(obs, state_in)
+    return actions, state_out, self.actor_critic.start_state().expand_as(state_in)
+
+
 def _onnx_export_kwargs_single_file() -> dict:
   """Build kwargs that request single-file ONNX export across torch versions."""
   try:
@@ -79,17 +96,26 @@ class AMPOnPolicyRunner(AmpOnPolicyRunner):
     is enabled) so that the ONNX model expects raw observations directly.
     """
     policy = self.alg.policy
+    was_training = policy.training
     # Include normalizer in the ONNX model if empirical normalization is used
     obs_normalizer = None
     if self.empirical_normalization:
       obs_normalizer = self.obs_normalizer
       obs_normalizer.to("cpu")
       obs_normalizer.eval()
-    wrapper = _OnnxPolicyWrapper(policy, obs_normalizer)
+    is_gru = policy.is_sequence
+    wrapper = (_OnnxGruPolicyWrapper if is_gru else _OnnxPolicyWrapper)(policy, obs_normalizer)
     wrapper.to("cpu")
     wrapper.eval()
-    num_obs = policy.actor[0].in_features
-    dummy_input = torch.zeros(ONNX_EXPORT_DUMMY_BATCH, num_obs)
+    if is_gru:
+      dummy_input = (
+        torch.zeros(ONNX_EXPORT_DUMMY_BATCH, policy.num_actor_obs),
+        torch.zeros(ONNX_EXPORT_DUMMY_BATCH, policy.rnn.hidden_size),
+      )
+      inputs, outputs = ["obs", "state_in"], ["actions", "state_out", "state_init"]
+    else:
+      dummy_input = torch.zeros(ONNX_EXPORT_DUMMY_BATCH, policy.actor[0].in_features)
+      inputs, outputs = ["obs"], ["actions"]
     os.makedirs(path, exist_ok=True)
     torch.onnx.export(
       wrapper,
@@ -97,16 +123,19 @@ class AMPOnPolicyRunner(AmpOnPolicyRunner):
       os.path.join(path, filename),
       export_params=True,
       opset_version=18,
-      input_names=["obs"],
-      output_names=["actions"],
-      dynamic_axes={"obs": {0: "batch"}, "actions": {0: "batch"}},
+      input_names=inputs,
+      output_names=outputs,
+      dynamic_axes={name: {0: "batch"} for name in inputs + outputs},
       **_onnx_export_kwargs_single_file(),
     )
     _inline_external_onnx_data(os.path.join(path, filename))
-    # move policy back to training device
+    # Back to the training device and mode. eval() above also stops the running
+    # statistics of the normalizer. Without this, they froze at the first save.
     policy.to(self.device)
+    policy.train(was_training)
     if obs_normalizer is not None:
       obs_normalizer.to(self.device)
+      obs_normalizer.train(was_training)
 
   def save(self, path: str, infos=None):
     # super().save() uploads the raw .pt checkpoint to wandb via

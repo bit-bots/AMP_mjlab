@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import torch
 
+from rsl_rl.modules.actor_critic_gru import SequenceBatch
 from rsl_rl.utils import split_and_pad_trajectories
 
 
@@ -103,6 +104,12 @@ class RolloutStorage:
         # Flat sample indices of the last mini-batch from mini_batch_generator.
         # The aux loss uses them to get the aux targets of the same samples.
         self.last_batch_idx = None
+
+        # For ActorCriticGRU: state before step 0 (A, N, H) and fresh flags (N,)
+        self.sequence_start_state = None
+        self.sequence_start_fresh = None
+        # The last rollout, as context of the sequences (False in the first rollout)
+        self.has_context = False
 
         # For RNN networks
         self.saved_hidden_states_a = None
@@ -271,6 +278,63 @@ class RolloutStorage:
                     None,
                     None,
                 ), None, rnd_state_batch
+
+    def set_sequence_start(self, state, fresh):
+        """Call before the first step of a rollout. Keeps the last rollout as the
+        context of the new sequences, with the GRU state before it."""
+        if self.sequence_start_state is None:
+            self.sequence_start_state = torch.zeros(*state.shape, device=self.device)
+            self.sequence_start_fresh = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            self.context_start_state = torch.zeros_like(self.sequence_start_state)
+            self.context_start_fresh = torch.zeros_like(self.sequence_start_fresh)
+            self.context_obs = torch.zeros_like(self.observations)
+            self.context_dones = torch.zeros_like(self.dones)
+        else:
+            self.context_start_state.copy_(self.sequence_start_state)
+            self.context_start_fresh.copy_(self.sequence_start_fresh)
+            self.context_obs.copy_(self.observations)
+            self.context_dones.copy_(self.dones)
+            self.has_context = True
+        self.sequence_start_state.copy_(state)
+        self.sequence_start_fresh.copy_(fresh)
+
+    # for reinforcement learning with ActorCriticGRU
+    def sequence_mini_batch_generator(self, num_mini_batches, num_epochs=8):
+        """Mini-batches of full env sequences. The samples are flat (time first,
+        then env), in the same format as mini_batch_generator. The place of the
+        hidden states holds the SequenceBatch."""
+        if self.privileged_observations is None or self.rnd_state_shape is not None:
+            raise ValueError("ActorCriticGRU needs privileged observations and does not support RND.")
+        mini_batch_size = self.num_envs // num_mini_batches
+        steps = torch.arange(self.num_transitions_per_env, device=self.device)[:, None]
+        for _ in range(num_epochs):
+            order = torch.randperm(self.num_envs, device=self.device)
+            for i in range(num_mini_batches):
+                envs = order[i * mini_batch_size : (i + 1) * mini_batch_size]
+                self.last_batch_idx = (steps * self.num_envs + envs).flatten()
+                if self.has_context:
+                    sequence = SequenceBatch(
+                        num_steps=self.num_transitions_per_env,
+                        dones=torch.cat([self.context_dones[:, envs, 0], self.dones[:, envs, 0]]),
+                        start_state=self.context_start_state[:, envs],
+                        start_fresh=self.context_start_fresh[envs],
+                        context_obs=self.context_obs[:, envs],
+                    )
+                else:
+                    sequence = SequenceBatch(
+                        num_steps=self.num_transitions_per_env,
+                        dones=self.dones[:, envs, 0],
+                        start_state=self.sequence_start_state[:, envs],
+                        start_fresh=self.sequence_start_fresh[envs],
+                    )
+                batch = [
+                    x[:, envs].flatten(0, 1)
+                    for x in (
+                        self.observations, self.privileged_observations, self.actions, self.values,
+                        self.advantages, self.returns, self.actions_log_prob, self.mu, self.sigma,
+                    )
+                ]
+                yield (*batch, (sequence, None), None, None)
 
     # for reinfrocement learning with recurrent networks
     def recurrent_mini_batch_generator(self, num_mini_batches, num_epochs=8):

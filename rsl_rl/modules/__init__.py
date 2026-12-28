@@ -19,6 +19,7 @@
 """Definitions for neural-network components for RL-agents."""
 
 from .actor_critic import ActorCritic
+from .actor_critic_gru import ActorCriticGRU
 from .actor_critic_recurrent import ActorCriticRecurrent
 from .aux_head import AuxStateHead
 from .discriminator import Discriminator
@@ -29,6 +30,7 @@ from .student_teacher_recurrent import StudentTeacherRecurrent
 
 __all__ = [
     "ActorCritic",
+    "ActorCriticGRU",
     "ActorCriticRecurrent",
     "AuxStateHead",
     "EmpiricalNormalization",

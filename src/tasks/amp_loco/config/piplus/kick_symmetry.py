@@ -20,8 +20,8 @@ History layouts:
   - critic: time-major (``history_ordering="time"``), CRITIC_HISTORY_STEPS
     frames of all terms: [frame_0 terms, frame_1 terms, ...],
   - actor: term-major, each term with its own history (``actor_term_history_steps``:
-    BALL_HISTORY_STEPS for the ball position, ACTOR_PROPRIO_HISTORY_STEPS for
-    the other terms): [term_0 steps, term_1 steps, ...], oldest step first.
+    one step now, because the GRU of the actor keeps the past):
+    [term_0 steps, term_1 steps, ...], oldest step first.
 The mirror applies to each step of each term. ``_check_kick_obs_layout``
 compares the layout below with the env and raises an error on a mismatch.
 

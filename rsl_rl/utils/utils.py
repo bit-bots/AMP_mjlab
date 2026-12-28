@@ -47,6 +47,13 @@ class RunningMeanStd:
         batch_count = arr.shape[0]
         self.update_from_moments(batch_mean, batch_var, batch_count)
 
+    def update_torch(self, x: torch.Tensor) -> None:
+        """Same as ``update``, but the mean and variance come from the GPU. Only
+        these small vectors go to the CPU, not the full batch."""
+        x = x.detach().double()
+        moments = torch.stack([x.mean(dim=0), x.var(dim=0, unbiased=False)]).cpu().numpy()
+        self.update_from_moments(moments[0], moments[1], x.shape[0])
+
     def update_from_moments(self, batch_mean: np.ndarray, batch_var: np.ndarray, batch_count: int) -> None:
         delta = batch_mean - self.mean
         tot_count = self.count + batch_count

@@ -30,6 +30,7 @@ from rsl_rl.algorithms import AMPPPO
 from rsl_rl.env import VecEnv
 from rsl_rl.modules import (
     ActorCritic,
+    ActorCriticGRU,
     ActorCriticRecurrent,
     Discriminator,
     EmpiricalNormalization,
@@ -53,11 +54,11 @@ def _migrate_train_cfg(train_cfg: dict) -> None:
             "critic_hidden_dims": list(critic_cfg.get("hidden_dims", [256, 256, 256])),
             "activation": actor_cfg.get("activation", "elu"),
         }
-        # Optional encoder of the actor observation history (see
-        # rsl_rl/modules/temporal_encoder.py). The critic has no encoder.
-        history_encoder = actor_cfg.get("history_encoder")
-        if history_encoder:
-            policy_cfg["actor_history_encoder"] = dict(history_encoder)
+        # Optional GRU actor (see rsl_rl/modules/actor_critic_gru.py).
+        gru = actor_cfg.get("gru")
+        if gru:
+            policy_cfg["class_name"] = "ActorCriticGRU"
+            policy_cfg.update(gru)
         dist_cfg = actor_cfg.get("distribution_cfg") or {}
         if dist_cfg:
             policy_cfg["init_noise_std"] = dist_cfg.get("init_std", 1.0)
@@ -453,6 +454,7 @@ class AmpOnPolicyRunner:
                 if it >= _sym["mirror_loss_off_iteration"] and _sym["use_mirror_loss"]:
                     _sym["use_mirror_loss"] = False
                     print(f"[AMPPPO] mirror loss switched off at iteration {it}")
+            self.alg.set_iteration(it)
             loss_dict = self.alg.update()
 
             stop = time.time()
@@ -757,6 +759,7 @@ class AmpOnPolicyRunner:
                 if hasattr(x, "keys"):
                     actor_key = "actor" if "actor" in x.keys() else "policy"
                     x = x[actor_key]
+                self._reset_play_state()
                 return self.alg.policy.act_inference(self.obs_normalizer(x))
 
             policy = _normed_inference
@@ -766,10 +769,16 @@ class AmpOnPolicyRunner:
                 if hasattr(x, "keys"):
                     actor_key = "actor" if "actor" in x.keys() else "policy"
                     x = x[actor_key]
+                self._reset_play_state()
                 return self.alg.policy.act_inference(x)
 
             policy = _plain_inference
         return policy
+
+    def _reset_play_state(self):
+        """Envs in the first step of an episode start with the learned GRU state."""
+        if self.alg.policy.is_sequence:
+            self.alg.policy.reset(self.env.unwrapped.episode_length_buf == 0)
 
     def train_mode(self):
         # -- PPO

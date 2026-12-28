@@ -6,9 +6,7 @@ Run: PYTHONPATH=. .venv/bin/python tests/test_kick_mirror.py (or with pytest)
 import torch
 
 from src.tasks.amp_loco.config.piplus.kick_env_cfg import (
-  ACTOR_PROPRIO_HISTORY_STEPS,
-  BALL_HISTORY_STEPS,
-  BALL_HISTORY_TERM,
+  ACTOR_HISTORY_STEPS,
   CRITIC_HISTORY_STEPS,
 )
 from src.tasks.amp_loco.config.piplus.kick_symmetry import (
@@ -28,7 +26,8 @@ CRITIC_OBS_DIM = CRITIC_HISTORY_STEPS * sum(d for _, d in KICK_CRITIC_TERMS)
 def test_layout_sizes():
   print(f"  actor obs {KICK_ACTOR_OBS_DIM}, critic obs {CRITIC_OBS_DIM}")
   for name, _, hist in KICK_ACTOR_LAYOUT:
-    assert hist == (BALL_HISTORY_STEPS if name == BALL_HISTORY_TERM else ACTOR_PROPRIO_HISTORY_STEPS)
+    assert hist == ACTOR_HISTORY_STEPS, name
+  assert KICK_ACTOR_OBS_DIM == 72
   assert CRITIC_OBS_DIM == 788
 
 
@@ -46,7 +45,7 @@ def test_actor_term_major_blocks():
   torch.manual_seed(1)
   obs = torch.randn(8, KICK_ACTOR_OBS_DIM)
   out = mirror_kick_actor_obs(obs)
-  s, hist, dim = actor_term_slice(BALL_HISTORY_TERM)
+  s, hist, dim = actor_term_slice("ball_pos_b")
   ball, ball_m = obs[:, s : s + hist * dim].reshape(8, hist, dim), out[:, s : s + hist * dim].reshape(8, hist, dim)
   assert torch.equal(ball_m[..., 0], ball[..., 0])
   assert torch.equal(ball_m[..., 1], -ball[..., 1])

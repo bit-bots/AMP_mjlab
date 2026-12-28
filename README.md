@@ -114,23 +114,24 @@ Shot balls (`kick_env_cfg.py`, `BALL_SHOT_*`):
 - At each ball spawn, the ball is shot at the robot with probability `shot_prob`. Else it is static.
 - Curriculum: no shot balls up to iteration 3000. Then the share rises to 0.75 and the max arrival speed rises from 1 to 4 m/s at iteration 13000. The log shows `Curriculum/ball_shot_prob` and `Curriculum/ball_shot_speed`.
 - A shot ball that passes the robot untouched is a miss. It respawns, and the reward `ball_missed` gives a penalty.
-- The reward `intercept_path` (`INTERCEPT_*` constants) pays the speed of the robot toward the straight path of the ball. It is active only for a shot ball that has no foot touch, rolls faster than 1 m/s and has not yet reached the robot. The paid speed is zero in a lane of 0.2 m half width around the path and rises to 1.5 m/s at 0.6 m further out. Moving away from the path gives a negative value. The goal is the line and not a point. The log shows `Episode_Reward/intercept_path`.
+- The reward `intercept_path` (`INTERCEPT_*` constants, weight 0 now, thus off) pays the speed of the robot toward the straight path of the ball. It is active only for a shot ball that has no foot touch, rolls faster than 1 m/s and has not yet reached the robot. The paid speed is zero in a lane of 0.2 m half width around the path and rises to 1.5 m/s at 0.6 m further out. Moving away from the path gives a negative value. The goal is the line and not a point. The log shows `Episode_Reward/intercept_path`.
 
-Auxiliary state head (training only, `rsl_rl/modules/aux_head.py`):
+Actor with a GRU (`rsl_rl/modules/actor_critic_gru.py`):
 
-- A linear head on the last hidden layer of the actor predicts the true present ball position, the ball velocity (torso frame) and the base linear velocity. The targets come from the observation group `aux`. The policy does not see this group.
-- The loss is the masked MSE on normalized targets, times `algorithm.aux_loss_coef` (0.1 for the kick tasks, 0 switches the head off). The log shows `Loss/aux` and `Loss/aux_<term>`.
-- The head is not part of the policy. The checkpoint keeps it under `aux_head_state_dict`. The ONNX export and its input/output are the same as without the head. Checkpoints without the head load, and the head starts fresh.
+- Each step, the GRU (512 units) reads the full actor observation of this step (72 values, no history). A trunk layer (512) gets the GRU output and the observation. Then the actor layers (256, 128) give the action. The critic stays dense, with 4 steps of clean state (788 values).
+- The state of the GRU runs through the full episode. It starts with a learned vector.
+- A training sequence has the last rollout (24 steps, context) and the present rollout (24 steps), about 1 s. The gradient goes back through both. The losses use only the present rollout, thus PPO is the same as for the dense actor.
+- The mirrored samples need the state after the mirrored past. Thus the rollout also runs the GRU on the mirrored observations.
+- ONNX export: inputs `obs [batch, 72]` and `state_in [batch, 512]`, outputs `actions [batch, 20]`, `state_out` and `state_init`. Give `state_init` as `state_in` at the start, then the last `state_out`.
 
-Actor observation and ball history encoder (`rsl_rl/modules/temporal_encoder.py`):
+World head (training only, `rsl_rl/modules/aux_head.py`):
 
-- Each actor term has its own history (`kick_env_cfg.py`): the ball position `ball_pos_b` has 50 steps (`BALL_HISTORY_STEPS`, 1 s). All other actor terms have 4 steps (`ACTOR_PROPRIO_HISTORY_STEPS`). The actor group has no group history, so the layout is term-major: the steps of one term are together, oldest step first. The actor observation has 426 values. The critic keeps 4 time-major steps of all terms (788 values).
-- The first module of the actor (`BallHistoryEncoder`) cuts the ball block (50 x 3) out of the actor observation. A transformer encodes it: patches of 5 steps (10 tokens), a shared linear embedding, a learned position embedding and two pre-LayerNorm blocks (d_model 64, 4 heads, FFN 128). The MLP (512, 256, 128) gets the other actor values unchanged, the ball token and the raw newest ball step.
-- The rl cfg selects it with `actor.history_encoder` (`ActorHistoryEncoderCfg` in `src/tasks/amp_loco/config/piplus/rl_cfg.py`). The type `mlp` gives the dense actor on all 426 values. The critic stays a dense MLP.
-- The mirror loss (`kick_symmetry.py`) uses the per-term layout `KICK_ACTOR_LAYOUT` for the actor.
-- ONNX export: input `obs [batch, 426]`, output `actions [batch, 20]`.
+- A linear layer on the trunk predicts the clean present state that the critic sees: all critic terms of one step (observation group `aux`). Nothing uses the prediction. The ball terms are masked if the ball is too far or new.
+- The loss is the masked MSE on normalized targets, mean over the terms. Its share of the gradient on the GRU, against the PPO surrogate, is 0.5 up to iteration 9000 and falls to 0.05 at iteration 24000. AMPPPO sets the loss coefficient for this share (`KICK_WORLD_LOSS_SHARE`, `KICK_WORLD_FADE_ITERATIONS` in `rl_cfg.py`).
+- The log shows `Loss/aux`, `Loss/aux_<term>`, `Diag/aux_loss_coef`, `Diag/aux_share_wanted` and `Diag/aux_grad_share` (measured share).
+- The head is not part of the policy. The checkpoint keeps it under `aux_head_state_dict`.
 
-Unit tests: `PYTHONPATH=. .venv/bin/python tests/test_aux_head.py` and `tests/test_temporal_encoder.py` and `tests/test_kick_mirror.py` (the ONNX test needs onnxruntime, else it is skipped).
+Unit tests: `PYTHONPATH=. .venv/bin/python tests/test_<name>.py` for `aux_head`, `gru_actor`, `kick_mirror` and `intercept_reward`.
 
 ## Motion Data Preparation
 

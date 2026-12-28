@@ -9,21 +9,15 @@ from mjlab.rl import RslRlModelCfg, RslRlPpoAlgorithmCfg
 
 from src.tasks.amp_loco.config.g1.rl_cfg import RslRlAmpRunnerCfg
 from src.tasks.amp_loco.config.piplus.env_cfgs import AMP_BODY_NAMES, ANCHOR_NAME
-from src.tasks.amp_loco.config.piplus.kick_env_cfg import (
-  AUX_OBS_GROUP,
-  BALL_HISTORY_TERM,
-)
-from src.tasks.amp_loco.config.piplus.kick_symmetry import (
-  KICK_ACTOR_OBS_DIM,
-  actor_term_slice,
-)
+from src.tasks.amp_loco.config.piplus.kick_env_cfg import AUX_OBS_GROUP
 
-# Coefficient of the auxiliary state head loss of the kick tasks. The loss is
-# the mean of the per-term MSEs on normalized targets (about 1 at the start,
-# lower later). 0.1 keeps its gradient on the actor trunk below the mirror
-# loss (coefficient 1.0) and does not hide the PPO surrogate gradient. Another
-# implementation reported that an aux loss helps; it did not give a value.
-KICK_AUX_LOSS_COEF = 0.1
+# World head: share of its loss in the gradient on the GRU, against the PPO
+# surrogate. 0.5: both train the GRU equally. AMPPPO sets the loss coefficient
+# to get this share, because equal loss weights gave a share of about 0.9. The
+# share is constant up to the first iteration, then it falls linearly to the
+# second iteration.
+KICK_WORLD_LOSS_SHARE = (0.5, 0.05)
+KICK_WORLD_FADE_ITERATIONS = (9_000, 24_000)
 
 _MOTION_DATA_DIR = os.path.join(
   os.path.dirname(os.path.abspath(__file__)),
@@ -33,45 +27,19 @@ _MOTION_DATA_DIR = os.path.join(
 
 _NUM_JOINTS = 20
 
-# Place of the ball history block in the flat kick actor observation (see
-# KICK_ACTOR_LAYOUT in kick_symmetry.py): start column, steps, dim per step.
-KICK_BALL_START, KICK_BALL_STEPS, KICK_BALL_STEP_DIM = actor_term_slice(BALL_HISTORY_TERM)
-
-
 @dataclass
-class ActorHistoryEncoderCfg:
-  """Encoder of the ball history in the actor (see
-  rsl_rl/modules/temporal_encoder.py).
+class ActorGruCfg:
+  """GRU of the actor (see rsl_rl/modules/actor_critic_gru.py)."""
 
-  The encoder is the first module of the actor. It cuts the ball block out of
-  the flat actor observation and encodes it with a transformer. The MLP of
-  ``hidden_dims`` gets the other actor observations (unchanged), the ball
-  token (d_model values) and the raw newest ball step. The critic has no
-  encoder.
-  """
-
-  # "ball_transformer": the ball history encoder. "mlp": no encoder, the actor
-  # is the dense MLP on the flat observation.
-  type: Literal["mlp", "ball_transformer"] = "ball_transformer"
-  # Size of the actor observation, start column of the ball block, ball
-  # steps and values per ball step. The encoder checks num_obs.
-  num_obs: int = KICK_ACTOR_OBS_DIM
-  ball_start: int = KICK_BALL_START
-  num_steps: int = KICK_BALL_STEPS
-  step_dim: int = KICK_BALL_STEP_DIM
-  d_model: int = 64
-  num_heads: int = 4
-  num_layers: int = 2
-  ffn_dim: int = 128
-  # Ball steps in one token (patch).
-  patch_len: int = 5
+  rnn_hidden_dim: int = 512
+  trunk_dim: int = 512
 
 
 @dataclass
 class RslRlActorModelCfg(RslRlModelCfg):
-  """Actor model cfg with an encoder of the observation history."""
+  """Actor model cfg with a GRU. ``hidden_dims`` are the layers after the trunk."""
 
-  history_encoder: ActorHistoryEncoderCfg = field(default_factory=ActorHistoryEncoderCfg)
+  gru: ActorGruCfg = field(default_factory=ActorGruCfg)
 
 
 def piplus_amp_ppo_runner_cfg() -> RslRlAmpRunnerCfg:
@@ -157,6 +125,10 @@ class RslRlAmpPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
   # 0.0 switches the head and its loss off.
   aux_loss_coef: float = 0.0
   aux_obs_group: str = "aux"
+  # (first, last) gradient share of the aux loss and the iterations of its fade.
+  # None: aux_loss_coef stays constant.
+  aux_loss_share: tuple[float, float] | None = None
+  aux_fade_iterations: tuple[int, int] = (0, 1)
 
 
 @dataclass
@@ -209,20 +181,21 @@ def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpSymmetricRunnerCfg:
   base = piplus_amp_ppo_runner_cfg()
   # init_std=2.0 (was 1.0): a wider initial action-noise distribution for
   # more exploration early in training.
-  # The ball position has a long history (BALL_HISTORY_STEPS). A transformer
-  # encoder reads it. The other actor terms keep a short history and go to
-  # the MLP unchanged. The MLP head stays (512, 256, 128).
+  # A GRU reads the full actor observation of each step. Then a trunk layer and
+  # the actor MLP. The critic stays dense.
   kick_actor = RslRlActorModelCfg(
     **{f.name: getattr(base.actor, f.name) for f in dataclasses.fields(base.actor)},
-    history_encoder=ActorHistoryEncoderCfg(),
   )
   kick_actor = dataclasses.replace(
     kick_actor,
+    hidden_dims=(256, 128),
     distribution_cfg={**base.actor.distribution_cfg, "init_std": 2.0},
   )
   algorithm = RslRlAmpPpoAlgorithmCfg(
     **dataclasses.asdict(base.algorithm),
-    aux_loss_coef=KICK_AUX_LOSS_COEF,
+    aux_loss_coef=1.0,
+    aux_loss_share=KICK_WORLD_LOSS_SHARE,
+    aux_fade_iterations=KICK_WORLD_FADE_ITERATIONS,
     aux_obs_group=AUX_OBS_GROUP,
   )
   fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
@@ -236,7 +209,7 @@ def piplus_amp_kick_ppo_runner_cfg() -> RslRlAmpSymmetricRunnerCfg:
     amp_reward_coef=0.16,
     amp_task_reward_lerp=0.30,
     save_interval=500,
-    max_iterations=30_000,  # was 100001; the kick policy converges (or breaks) well before
+    max_iterations=30_000,
   )
 
 

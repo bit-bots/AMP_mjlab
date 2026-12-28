@@ -75,7 +75,11 @@ class AuxVizViewer(P.ViserPlayViewer):
       if runner.cfg["empirical_normalization"]:
         x = runner.obs_normalizer(x)
       std = torch.sqrt(head.target_var).clamp(min=head.min_std)
-      pred = head(actor_features(policy, x)) * std + head.target_mean
+      # The policy step for this obs is done: use its trunk features.
+      features = policy.last_features if policy.is_sequence else actor_features(policy, x)
+      if features is None:
+        return
+      pred = head(features) * std + head.target_mean
       true, mask = head.split(obs["aux"])
 
     cols = {name: (s, e) for name, s, e in head._target_cols()}

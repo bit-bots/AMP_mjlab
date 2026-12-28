@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import math
 from itertools import chain
 
 import torch
@@ -69,6 +70,11 @@ class AMPPPO:
         # Auxiliary state head (training only). The head is off if the
         # coefficient is 0 or if the env has no aux observation group.
         aux_loss_coef: float = 0.0,
+        # (first, last) share of the aux loss in the gradient on the GRU, faded
+        # over these iterations (see _balance_aux_loss).
+        # None: aux_loss_coef stays constant.
+        aux_loss_share: tuple[float, float] | None = None,
+        aux_fade_iterations: tuple[int, int] = (0, 1),
         aux_obs_group: str = "aux",
         # (term name, dim) of the aux observation group. The runner fills it in.
         aux_term_dims: list | None = None,
@@ -119,6 +125,11 @@ class AMPPPO:
         else:
             self.symmetry = None
 
+        # The GRU actor also follows the mirrored past of each env.
+        if policy.is_sequence and self.symmetry is not None:
+            func, sym_env = self.symmetry["data_augmentation_func"], self.symmetry["_env"]
+            policy.mirror_obs_fn = lambda x: func(obs=x, actions=None, env=sym_env, obs_type="policy")[0][x.shape[0] :]
+
         # Discriminator components
         self.amploss_coef = 1.0
         self.min_std = min_std
@@ -143,12 +154,19 @@ class AMPPPO:
         # last optimizer group ("aux_head"); the runner relies on this order
         # to load optimizer states of checkpoints with or without the head.
         self.aux_loss_coef = float(aux_loss_coef)
+        self.aux_loss_share = aux_loss_share
+        self.aux_fade_iterations = aux_fade_iterations
+        self.aux_share_now = aux_loss_share[0] if aux_loss_share is not None else None
+        self.aux_grad_ratio: float | None = None  # |PPO surrogate| / |aux| on the GRU
+        if aux_loss_share is not None and not policy.is_sequence:
+            raise ValueError("aux_loss_share needs the GRU actor.")
         self.aux_obs_group = aux_obs_group
         self.aux_head: AuxStateHead | None = None
         if self.aux_loss_coef > 0.0 and aux_term_dims:
             if self.policy.is_recurrent:
                 raise ValueError("The auxiliary state head supports only feed-forward policies.")
-            self.aux_head = AuxStateHead(actor_feature_dim(self.policy), aux_term_dims).to(self.device)
+            feature_dim = self.policy.feature_dim if self.policy.is_sequence else actor_feature_dim(self.policy)
+            self.aux_head = AuxStateHead(feature_dim, aux_term_dims).to(self.device)
             params.append({"params": self.aux_head.parameters(), "name": "aux_head"})
         self.optimizer = optim.Adam(params, lr=learning_rate)
         # Create rollout storage
@@ -214,6 +232,8 @@ class AMPPPO:
     def act(self, obs, critic_obs, amp_obs, aux_obs=None):
         if self.policy.is_recurrent:
             self.transition.hidden_states = self.policy.get_hidden_states()
+        if self.policy.is_sequence and self.storage.step == 0:
+            self.storage.set_sequence_start(*self.policy.sequence_start(obs.shape[0]))
         # compute the actions and values
         self.transition.actions = self.policy.act(obs).detach()
         self.transition.values = self.policy.evaluate(critic_obs).detach()
@@ -294,6 +314,7 @@ class AMPPPO:
             # Update the running target statistics with this rollout first.
             self.aux_head.update_normalization(self.storage.aux_targets)
             aux_targets_flat = self.storage.aux_targets.flatten(0, 1)
+        aux_grad_share: float | None = None
         skipped_non_finite_batches = 0
         skipped_loss_threshold_batches = 0
         # Mini-batches with a non-finite total loss (after the mirror loss) that
@@ -313,7 +334,9 @@ class AMPPPO:
                 diag_max["max_ratio_mirrored"] = 0.0
 
         # generator for mini batches
-        if self.policy.is_recurrent:
+        if self.policy.is_sequence:
+            generator = self.storage.sequence_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+        elif self.policy.is_recurrent:
             generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         else:
             generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
@@ -478,12 +501,17 @@ class AMPPPO:
             # Auxiliary head loss. Only the original (not mirrored) samples are
             # used: their targets are the simulator state of the same step. The
             # mirrored half has no matching targets, so it is not used.
-            # The features come from a second pass through the actor trunk;
-            # the gradient flows into the trunk.
+            # The gradient flows into the actor trunk. A feed-forward actor
+            # needs a second pass for the features, the GRU actor does not.
             if self.aux_head is not None:
                 aux_batch = aux_targets_flat[self.storage.last_batch_idx]
-                features = actor_features(self.policy, obs_batch[:original_batch_size])
+                if self.policy.is_sequence:
+                    features = self.policy.last_features[:original_batch_size]
+                else:
+                    features = actor_features(self.policy, obs_batch[:original_batch_size])
                 aux_loss, aux_parts = self.aux_head.loss(features, aux_batch)
+                if self.policy.is_sequence and aux_grad_share is None:
+                    aux_grad_share = self._balance_aux_loss(surrogate_loss, aux_loss)
                 loss = loss + self.aux_loss_coef * aux_loss
 
             # Symmetry loss
@@ -628,8 +656,8 @@ class AMPPPO:
                 self.rnd_optimizer.step()
 
             if self.amp_normalizer is not None:
-                self.amp_normalizer.update(policy_state.cpu().numpy())
-                self.amp_normalizer.update(expert_state.cpu().numpy())
+                self.amp_normalizer.update_torch(policy_state)
+                self.amp_normalizer.update_torch(expert_state)
 
             # Store the losses
             effective_updates += 1
@@ -691,9 +719,49 @@ class AMPPPO:
                 loss_dict[key] = value / num_updates
 
         self.diag_stats = dict(diag_max)
+        if self.aux_head is not None:
+            self.diag_stats["aux_loss_coef"] = self.aux_loss_coef
+            if self.aux_share_now is not None:
+                self.diag_stats["aux_share_wanted"] = self.aux_share_now
+        if aux_grad_share is not None:
+            self.diag_stats["aux_grad_share"] = aux_grad_share
         self.diag_stats["applied_non_finite_loss_batches"] = float(applied_non_finite_loss_batches)
 
         return loss_dict
+
+    def _balance_aux_loss(self, surrogate_loss, aux_loss) -> float:
+        """Set aux_loss_coef from the gradients on the GRU.
+
+        Equal weights of the loss values do not give equal gradients (measured:
+        about 0.9 for the world head). Thus the coefficient makes the gradient
+        norm of the aux loss the wanted share of (aux + PPO surrogate). The ratio
+        of the norms is smoothed over the iterations. Returns the share that the
+        new coefficient gives in this mini-batch.
+        """
+        params = list(self.policy.rnn.parameters())
+
+        def norm(loss):
+            return float(torch.sqrt(sum((g**2).sum() for g in torch.autograd.grad(loss, params, retain_graph=True))))
+
+        rl, aux = norm(surrogate_loss), norm(aux_loss)
+        # A fresh head has zero weights and gives no gradient: keep the ratio.
+        if math.isfinite(rl) and math.isfinite(aux) and aux > 1e-6:
+            ratio = rl / aux
+            old = self.aux_grad_ratio
+            self.aux_grad_ratio = ratio if old is None else 0.95 * old + 0.05 * ratio
+        if self.aux_loss_share is not None and self.aux_grad_ratio is not None:
+            share = self.aux_share_now
+            self.aux_loss_coef = min(share / (1.0 - share) * self.aux_grad_ratio, 1.0)
+        return self.aux_loss_coef * aux / (self.aux_loss_coef * aux + rl + 1e-12)
+
+    def set_iteration(self, iteration: int):
+        """Fade of the aux loss: the wanted share of its gradient."""
+        if self.aux_head is None or self.aux_loss_share is None:
+            return
+        first, last = self.aux_loss_share
+        begin, end = self.aux_fade_iterations
+        x = min(max((iteration - begin) / max(end - begin, 1), 0.0), 1.0)
+        self.aux_share_now = first + (last - first) * x
 
     @staticmethod
     def _update_diag_max(diag_max: dict, diag_batch: dict):
