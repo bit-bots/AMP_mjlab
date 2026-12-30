@@ -109,6 +109,21 @@ Note: ONNX export is enabled by default in both training and play workflows.
 
 Tasks `PiPlus-AMP-Kick` and `PiPlus-AMP-Kick-DA` (mirror augmentation).
 
+Baseline (2026-12-30): new kick work starts from this version.
+
+- Run `kick_gru_ball_rules_2k`, code of commit `747aa92`, seed 42, 2048 envs, 30000 iterations. It ran on one RTX 2080 Ti for about 37 h.
+- Command: `PYTHONPATH=. .venv/bin/python scripts/train.py PiPlus-AMP-Kick-DA --env.scene.num-envs=2048 --agent.run-name=kick_gru_ball_rules_2k`
+- Policy: `logs/rsl_rl/piplus_amp_kick_symmetric/2026-12-28_21-24-00_kick_gru_ball_rules_2k/`, files `model_29999.pt` and `policy.onnx`. Git does not track `logs/`.
+- The table shows training values with exploration noise, as the mean of iterations 28737 to 29236. The older run was stopped at iteration 29236.
+
+| Run | `ball_missed` | `kick_impact` | `kick_direction` | Episode length | Falls |
+|---|---|---|---|---|---|
+| Baseline, 2048 envs | -0.334 | 4.57 | 0.264 | 907 | 15.6 % |
+| `kick_gru_residual_eqw_4k` (old ball rules), 4096 envs | -0.484 | 4.55 | 0.244 | 915 | 14.3 % |
+| `kick_intercept100_from3000_4k` (transformer), 4096 envs | -0.335 | 3.16 | 0.111 | 893 | 16.7 % |
+
+Limit: `ball_missed` counts misses per episode and not per shot ball. A weak touch keeps the ball in play, so there can be fewer shots per episode with the new ball rules.
+
 Shot balls (`kick_env_cfg.py`, `BALL_SHOT_*`):
 
 - At each ball spawn, the ball is shot at the robot with probability `shot_prob`. Else it is static.
